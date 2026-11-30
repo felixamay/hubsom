@@ -1,5 +1,9 @@
 import { readJsonFile, writeJsonFile } from "@/lib/data/persist";
 import {
+  canTransitionOrderStatus,
+  illegalOrderStatusError,
+} from "@/lib/orders/status-transitions";
+import {
   formatShippingBlock,
   mapsSearchUrl,
   normalizeGeoLocation,
@@ -81,6 +85,10 @@ export async function updateOrderStatus(
   const store = await load();
   const idx = store.orders.findIndex((o) => o.id === orderId);
   if (idx < 0) return undefined;
+  const current = store.orders[idx].status;
+  if (!canTransitionOrderStatus(current, status)) {
+    throw new Error(illegalOrderStatusError(current, status));
+  }
   store.orders[idx] = { ...store.orders[idx], status };
   await save(store);
   return store.orders[idx];

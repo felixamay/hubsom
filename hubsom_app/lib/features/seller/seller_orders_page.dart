@@ -8,13 +8,6 @@ import '../../core/utils/money.dart';
 import '../../models/order.dart';
 import '../../models/shipment.dart';
 
-const _orderStatuses = <String>[
-  'paid',
-  'processing',
-  'shipped',
-  'delivered',
-  'cancelled',
-];
 
 class SellerOrdersPage extends ConsumerStatefulWidget {
   const SellerOrdersPage({super.key});
@@ -213,19 +206,22 @@ class _SellerOrdersPageState extends ConsumerState<SellerOrdersPage>
                                               child: DropdownButtonHideUnderline(
                                                 child: DropdownButton<String>(
                                                   isExpanded: true,
-                                                  value: _orderStatuses
-                                                          .contains(o.status)
-                                                      ? o.status
-                                                      : 'paid',
+                                                  value: o.status,
                                                   items: [
                                                     for (final s
-                                                        in _orderStatuses)
+                                                        in Order.selectableStatuses(
+                                                      o.status,
+                                                    ))
                                                       DropdownMenuItem(
                                                         value: s,
                                                         child: Text(s),
                                                       ),
                                                   ],
-                                                  onChanged: busy
+                                                  onChanged: busy ||
+                                                          Order.selectableStatuses(
+                                                                o.status,
+                                                              ).length <=
+                                                              1
                                                       ? null
                                                       : (v) {
                                                           if (v == null ||

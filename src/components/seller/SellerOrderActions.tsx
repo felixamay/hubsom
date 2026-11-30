@@ -41,7 +41,7 @@ export function SellerOrderActions({
 
   return (
     <div className="flex flex-wrap items-center gap-2 pt-1">
-      {status !== "fulfilled" && status !== "cancelled" ? (
+      {status === "paid" ? (
         <button
           type="button"
           disabled={pending}
