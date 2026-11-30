@@ -177,6 +177,59 @@ class Order extends Equatable {
   @override
   List<Object?> get props => [id, status, subtotalGhs, lines];
 
+  /// Seller/Huber status changes. Checkout starts at pending_payment;
+  /// only paid or cancelled may leave that state so unpaid bags cannot ship.
+  static bool canTransitionStatus(String from, String to) {
+    if (from == to) return true;
+    switch (from) {
+      case 'pending_payment':
+        return to == 'paid' || to == 'cancelled';
+      case 'paid':
+        return to == 'processing' ||
+            to == 'shipped' ||
+            to == 'delivered' ||
+            to == 'fulfilled' ||
+            to == 'cancelled';
+      case 'processing':
+        return to == 'shipped' ||
+            to == 'delivered' ||
+            to == 'fulfilled' ||
+            to == 'cancelled';
+      case 'shipped':
+        return to == 'delivered' || to == 'fulfilled';
+      default:
+        return false;
+    }
+  }
+
+  static String illegalStatusError(String from, String to) {
+    if (from == 'pending_payment') {
+      return 'Unpaid orders can only be marked paid or cancelled (not ${to.replaceAll('_', ' ')})';
+    }
+    if (from == 'cancelled') {
+      return 'Cancelled orders cannot be reopened';
+    }
+    return 'Cannot change order from ${from.replaceAll('_', ' ')} to ${to.replaceAll('_', ' ')}';
+  }
+
+  /// Current status plus legal next steps for the seller status dropdown.
+  static List<String> selectableStatuses(String current) {
+    const candidates = <String>[
+      'pending_payment',
+      'paid',
+      'processing',
+      'shipped',
+      'delivered',
+      'cancelled',
+    ];
+    final next = <String>[current];
+    for (final status in candidates) {
+      if (status == current) continue;
+      if (canTransitionStatus(current, status)) next.add(status);
+    }
+    return next;
+  }
+
   Order copyWith({
     String? status,
     String? buyerName,

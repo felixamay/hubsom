@@ -168,6 +168,9 @@ class LocalHuberStore {
   static Future<Order> updateOrderStatus(String orderId, String status) async {
     final current = getOrder(orderId);
     if (current == null) throw StateError('Order not found');
+    if (!Order.canTransitionStatus(current.status, status)) {
+      throw StateError(Order.illegalStatusError(current.status, status));
+    }
     return saveOrder(current.copyWith(status: status));
   }
 
