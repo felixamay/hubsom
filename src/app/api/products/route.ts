@@ -5,6 +5,7 @@ import {
   getFlashSaleProducts,
   listProducts,
 } from "@/lib/data/products";
+import { normalizeFlashSaleInput, type FlashSaleWindow } from "@/lib/pricing";
 import { ensureSellerForUser } from "@/lib/data/sellers";
 import { getUserById, updateUserProfile } from "@/lib/data/users";
 import type { ProductCategory } from "@/types";
@@ -106,6 +107,16 @@ export async function POST(request: Request) {
     });
   }
 
+  let flashSale: FlashSaleWindow | undefined;
+  try {
+    flashSale = normalizeFlashSaleInput(body.flashSale);
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Invalid flash sale" },
+      { status: 400 },
+    );
+  }
+
   const product = await createProduct({
     name: body.name,
     description: body.description,
@@ -116,7 +127,7 @@ export async function POST(request: Request) {
     sellerId: seller.id,
     images,
     tags: body.tags,
-    flashSale: body.flashSale,
+    flashSale,
   });
 
   return NextResponse.json({ product }, { status: 201 });

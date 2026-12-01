@@ -57,9 +57,19 @@ class Product extends Equatable {
   /// Remote/demo URL when not stored locally in Hive.
   final String? demoVideoUrl;
 
+  bool get isFlashSaleActive {
+    final sale = flashSale;
+    if (sale == null || sale.discountPct <= 0) return false;
+    final end = DateTime.tryParse(sale.endsAt);
+    if (end == null) return false;
+    return end.toUtc().isAfter(DateTime.now().toUtc());
+  }
+
   double get effectivePrice {
-    if (flashSale == null) return priceGhs;
-    return priceGhs * (1 - flashSale!.discountPct / 100);
+    if (!isFlashSaleActive) return priceGhs;
+    final pct = flashSale!.discountPct.clamp(0, 100).toDouble();
+    final price = priceGhs * (1 - pct / 100);
+    return price < 0 ? 0 : price;
   }
 
   bool get showsDemoVideo =>

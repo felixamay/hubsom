@@ -3,7 +3,7 @@ import Link from "next/link";
 import { SaveProductButton } from "@/components/product/SaveProductButton";
 import { categoryName } from "@/lib/categories";
 import { formatGhs } from "@/lib/currency";
-import { getEffectivePrice } from "@/lib/pricing";
+import { getEffectivePrice, isFlashSaleActive } from "@/lib/pricing";
 import type { Product } from "@/types";
 
 export function ProductCard({
@@ -26,7 +26,7 @@ export function ProductCard({
             className="object-cover transition duration-500 group-hover:scale-105"
             sizes="50vw"
           />
-          {product.flashSale && (
+          {isFlashSaleActive(product.flashSale) && product.flashSale && (
             <span className="absolute left-2 top-2 rounded-md bg-hubsom-live px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
               −{product.flashSale.discountPct}%
             </span>
