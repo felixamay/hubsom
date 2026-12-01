@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../config/firebase_options.dart';
 import 'firebase_bootstrap.dart';
 import 'local_store.dart';
+import 'shop_video_merge.dart';
 
 /// Firestore-backed Hubsom data so accounts work on any browser/device.
 ///
@@ -19,6 +20,12 @@ class CloudStore {
   static const accounts = 'accounts';
   static const hubers = 'hubers';
   static const offers = 'huberOffers';
+  static const purchaseOffers = 'purchaseOffers';
+  static const promotions = 'promotions';
+  static const adminControls = 'adminControls';
+  static const adminPayouts = 'adminPayouts';
+  static const adminIntakes = 'adminIntakes';
+  static const paymentAccounts = 'paymentAccounts';
   static const deliveries = 'huberDeliveries';
   static const orders = 'orders';
   static const shipments = 'shipments';
@@ -31,6 +38,9 @@ class CloudStore {
   static const productLikes = 'productLikes';
   static const productReviews = 'productReviews';
   static const shopVideos = 'shopVideos';
+  static const directMessages = 'directMessages';
+  static const notifications = 'notifications';
+  static const withdrawals = 'withdrawals';
 
   /// Tests set this to false so they do not write to production Firestore.
   static bool useNetwork = true;
@@ -171,8 +181,16 @@ class CloudStore {
     return null;
   }
 
+  static const alreadyExistsCode = 'account_already_exists';
+
   /// Writes an account and refuses to return until the server can read it back.
-  static Future<void> putAccount(String email, Map<String, dynamic> data) async {
+  ///
+  /// When [createOnly] is true, an existing Firestore account is not overwritten.
+  static Future<void> putAccount(
+    String email,
+    Map<String, dynamic> data, {
+    bool createOnly = false,
+  }) async {
     if (!useNetwork) {
       throw StateError('Account database is disabled in this environment');
     }
@@ -183,16 +201,46 @@ class CloudStore {
       'updatedAt': DateTime.now().toUtc().toIso8601String(),
     };
 
-    final res = await _rest.patch<dynamic>(
-      '$_root/$accounts/${Uri.encodeComponent(id)}',
-      queryParameters: {'key': _apiKey},
-      data: {'fields': encodeFields(payload)},
-    );
-    if (res.statusCode == null || res.statusCode! < 200 || res.statusCode! >= 300) {
-      throw StateError(
-        'Could not save your account'
-        '${res.data != null ? ': ${res.data}' : ''}',
+    if (createOnly) {
+      final existing = await getAccount(id);
+      if (existing != null) {
+        throw StateError(alreadyExistsCode);
+      }
+      // POST create — PATCH would overwrite if two signups raced.
+      final res = await _rest.post<dynamic>(
+        '$_root/$accounts',
+        queryParameters: {
+          'key': _apiKey,
+          'documentId': id,
+        },
+        data: {'fields': encodeFields(payload)},
       );
+      final code = res.statusCode ?? 0;
+      final err = _asJsonMap(res.data)?['error'];
+      final status = err is Map ? '${err['status']}' : '';
+      if (code == 409 || status == 'ALREADY_EXISTS') {
+        throw StateError(alreadyExistsCode);
+      }
+      if (code < 200 || code >= 300) {
+        throw StateError(
+          'Could not save your account'
+          '${res.data != null ? ': ${res.data}' : ''}',
+        );
+      }
+    } else {
+      final res = await _rest.patch<dynamic>(
+        '$_root/$accounts/${Uri.encodeComponent(id)}',
+        queryParameters: {'key': _apiKey},
+        data: {'fields': encodeFields(payload)},
+      );
+      if (res.statusCode == null ||
+          res.statusCode! < 200 ||
+          res.statusCode! >= 300) {
+        throw StateError(
+          'Could not save your account'
+          '${res.data != null ? ': ${res.data}' : ''}',
+        );
+      }
     }
 
     final verify = await getAccount(id);
@@ -211,13 +259,27 @@ class CloudStore {
     final sdk = _db;
     if (sdk != null) {
       try {
-        final batch = sdk.batch();
-        for (final row in rows) {
-          final id = '${row['id'] ?? ''}';
-          if (id.isEmpty) continue;
-          batch.set(sdk.collection(collection).doc(id), row, SetOptions(merge: true));
+        // Firestore batches are capped (~500 ops / ~10MB). Commit in slices.
+        const sliceSize = 20;
+        for (var i = 0; i < rows.length; i += sliceSize) {
+          final slice = rows.sublist(
+            i,
+            (i + sliceSize) > rows.length ? rows.length : i + sliceSize,
+          );
+          final batch = sdk.batch();
+          var ops = 0;
+          for (final row in slice) {
+            final id = '${row['id'] ?? ''}';
+            if (id.isEmpty) continue;
+            batch.set(
+              sdk.collection(collection).doc(id),
+              row,
+              SetOptions(merge: true),
+            );
+            ops++;
+          }
+          if (ops > 0) await batch.commit();
         }
-        await batch.commit();
         return;
       } catch (e) {
         if (kDebugMode) debugPrint('CloudStore.upsertDocs sdk: $e');
@@ -227,11 +289,23 @@ class CloudStore {
       final id = '${row['id'] ?? ''}';
       if (id.isEmpty) continue;
       try {
-        await _rest.patch<dynamic>(
+        final res = await _rest.patch<dynamic>(
           '$_root/$collection/${Uri.encodeComponent(id)}',
           queryParameters: {'key': _apiKey},
           data: {'fields': encodeFields(row)},
         );
+        final code = res.statusCode ?? 0;
+        if (code < 200 || code >= 300) {
+          // Create when patch cannot update a missing doc.
+          await _rest.post<dynamic>(
+            '$_root/$collection',
+            queryParameters: {
+              'key': _apiKey,
+              'documentId': id,
+            },
+            data: {'fields': encodeFields(row)},
+          );
+        }
       } catch (e) {
         if (kDebugMode) debugPrint('CloudStore.upsertDocs rest: $e');
       }
@@ -259,13 +333,126 @@ class CloudStore {
     }
   }
 
+  /// One document by id. Used for shop-video chunks so a slow phone does not
+  /// download every video in the collection just to play one clip.
+  static Future<Map<String, dynamic>?> getDoc(
+    String collection,
+    String id,
+  ) async {
+    if (!useNetwork || id.isEmpty) return null;
+    final sdk = _db;
+    if (sdk != null) {
+      try {
+        final snap = await sdk
+            .collection(collection)
+            .doc(id)
+            .get()
+            .timeout(const Duration(seconds: 20));
+        if (!snap.exists) return null;
+        final data = Map<String, dynamic>.from(snap.data() ?? const {});
+        data.putIfAbsent('id', () => snap.id);
+        return data;
+      } catch (e) {
+        if (kDebugMode) debugPrint('CloudStore.getDoc sdk: $e');
+      }
+    }
+    try {
+      final res = await _rest.get<dynamic>(
+        '$_root/$collection/${Uri.encodeComponent(id)}',
+        queryParameters: {'key': _apiKey},
+      );
+      if (res.statusCode == 404) return null;
+      final map = _asJsonMap(res.data);
+      if (map == null || map['error'] != null) return null;
+      final decoded = decodeDocument(map);
+      if (decoded.isEmpty) return null;
+      decoded.putIfAbsent('id', () => id);
+      return decoded;
+    } catch (e) {
+      if (kDebugMode) debugPrint('CloudStore.getDoc rest: $e');
+      return null;
+    }
+  }
+
+  /// Docs where [field] == [value]. Used for shop-video chunks so a phone never
+  /// downloads every clip's chunks to find one video.
+  static Future<List<Map<String, dynamic>>> queryDocs(
+    String collection, {
+    required String field,
+    required String value,
+  }) async {
+    if (!useNetwork || field.isEmpty || value.isEmpty) return const [];
+    final sdk = _db;
+    if (sdk != null) {
+      try {
+        final snap = await sdk
+            .collection(collection)
+            .where(field, isEqualTo: value)
+            .get()
+            .timeout(const Duration(seconds: 45));
+        return snap.docs.map((d) {
+          final data = Map<String, dynamic>.from(d.data());
+          data.putIfAbsent('id', () => d.id);
+          return data;
+        }).toList();
+      } catch (e) {
+        if (kDebugMode) debugPrint('CloudStore.queryDocs sdk: $e');
+      }
+    }
+    try {
+      final res = await _rest.post<dynamic>(
+        '$_root:runQuery',
+        queryParameters: {'key': _apiKey},
+        data: {
+          'structuredQuery': {
+            'from': [
+              {'collectionId': collection},
+            ],
+            'where': {
+              'fieldFilter': {
+                'field': {'fieldPath': field},
+                'op': 'EQUAL',
+                'value': {'stringValue': value},
+              },
+            },
+          },
+        },
+      );
+      final data = res.data;
+      if (data is! List) return const [];
+      final out = <Map<String, dynamic>>[];
+      for (final item in data) {
+        if (item is! Map) continue;
+        final doc = item['document'];
+        if (doc is! Map) continue;
+        final decoded = decodeDocument(doc);
+        if (decoded.isEmpty) continue;
+        final name = '${doc['name'] ?? ''}';
+        final docId = name.split('/').last;
+        if (docId.isNotEmpty) decoded.putIfAbsent('id', () => docId);
+        out.add(decoded);
+      }
+      return out;
+    } catch (e) {
+      if (kDebugMode) debugPrint('CloudStore.queryDocs rest: $e');
+      return const [];
+    }
+  }
+
   static Future<List<Map<String, dynamic>>> listDocs(String collection) async {
     if (!useNetwork) return const [];
     final sdk = _db;
     if (sdk != null) {
       try {
-        final snap = await sdk.collection(collection).get();
-        return snap.docs.map((d) => Map<String, dynamic>.from(d.data())).toList();
+        final snap = await sdk
+            .collection(collection)
+            .get()
+            .timeout(const Duration(seconds: 30));
+        return snap.docs.map((d) {
+          final data = Map<String, dynamic>.from(d.data());
+          data.putIfAbsent('id', () => d.id);
+          return data;
+        }).toList();
       } catch (e) {
         if (kDebugMode) debugPrint('CloudStore.listDocs sdk: $e');
       }
@@ -273,17 +460,21 @@ class CloudStore {
     try {
       final res = await _rest.get<dynamic>(
         '$_root/$collection',
-        queryParameters: {'key': _apiKey, 'pageSize': 100},
+        queryParameters: {'key': _apiKey, 'pageSize': 300},
       );
       final data = res.data;
       if (data is! Map) return const [];
       final docs = data['documents'];
       if (docs is! List) return const [];
-      return docs
-          .whereType<Map>()
-          .map((d) => decodeDocument(d))
-          .where((d) => d.isNotEmpty)
-          .toList();
+      return docs.whereType<Map>().map((d) {
+        final decoded = decodeDocument(d);
+        if (decoded.isEmpty) return <String, dynamic>{};
+        // REST name ends with .../documents/collection/docId
+        final name = '${d['name'] ?? ''}';
+        final docId = name.split('/').isNotEmpty ? name.split('/').last : '';
+        if (docId.isNotEmpty) decoded.putIfAbsent('id', () => docId);
+        return decoded;
+      }).where((d) => d.isNotEmpty).toList();
     } catch (e) {
       if (kDebugMode) debugPrint('CloudStore.listDocs rest: $e');
       return const [];
@@ -306,12 +497,47 @@ class CloudStore {
       'localProductLikes': productLikes,
       'localProductReviews': productReviews,
       'localShopVideos': shopVideos,
+      'localDirectMessages': directMessages,
+      'localNotifications': notifications,
+      'purchaseOffers': purchaseOffers,
+      'promotions': promotions,
+      'adminPayouts': adminPayouts,
+      'adminIntakes': adminIntakes,
+      'paymentAccounts': paymentAccounts,
+      'withdrawals': withdrawals,
     };
-    for (final entry in mapping.entries) {
-      final rows = await listDocs(entry.value);
-      if (rows.isEmpty) continue;
-      await LocalStore.setString(entry.key, jsonEncode(rows));
-    }
+    await Future.wait(mapping.entries.map((entry) async {
+      try {
+        final rows = await listDocs(entry.value);
+        if (rows.isEmpty) return;
+        if (entry.key == 'localShopVideos') {
+          final raw = LocalStore.getString(entry.key);
+          final local = <Map<String, dynamic>>[];
+          if (raw != null && raw.isNotEmpty) {
+            try {
+              final decoded = jsonDecode(raw);
+              if (decoded is List) {
+                for (final e in decoded) {
+                  if (e is Map) {
+                    local.add(Map<String, dynamic>.from(e));
+                  }
+                }
+              }
+            } catch (_) {}
+          }
+          await LocalStore.setString(
+            entry.key,
+            jsonEncode(mergeShopVideoDocs(local: local, incoming: rows)),
+          );
+          return;
+        }
+        await LocalStore.setString(entry.key, jsonEncode(rows));
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('CloudStore.hydrateLocalCache ${entry.value}: $e');
+        }
+      }
+    }));
   }
 
   static Map<String, dynamic> encodeFields(Map<String, dynamic> data) {

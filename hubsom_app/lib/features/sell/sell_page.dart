@@ -91,6 +91,12 @@ class SellPage extends ConsumerWidget {
           ),
           _tile(
             context,
+            Icons.video_library_outlined,
+            'My videos',
+            '/seller/videos',
+          ),
+          _tile(
+            context,
             Icons.play_circle_outline,
             'Watch videos',
             '/videos',
@@ -98,7 +104,7 @@ class SellPage extends ConsumerWidget {
         ],
         const SizedBox(height: 24),
         if (user != null && (user.isHuber || user.role == 'admin'))
-          _tile(context, Icons.two_wheeler, 'Huber driver hub', '/huber')
+          _tile(context, Icons.two_wheeler, 'Hail Rider hub', '/huber')
         else
           ListTile(
             contentPadding: EdgeInsets.zero,
@@ -107,7 +113,7 @@ class SellPage extends ConsumerWidget {
               color: HubsomColors.huberNavy,
             ),
             title: const Text(
-              'Drive with Huber',
+              'Drive as a Hail Rider',
               style: TextStyle(fontWeight: FontWeight.w600),
             ),
             subtitle: const Text(

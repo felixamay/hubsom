@@ -47,6 +47,7 @@ class LiveAuction extends Equatable {
     this.recentBids = const [],
     this.orderId,
     this.askingPriceGhs,
+    this.durationSeconds = 30,
   });
 
   final String id;
@@ -65,6 +66,8 @@ class LiveAuction extends Equatable {
   final String? orderId;
   /// Seller-only reserve / asking price (hidden from viewers).
   final double? askingPriceGhs;
+  /// Clock length for this lot (and the next auto-relist).
+  final int durationSeconds;
 
   double get nextMinBidGhs => currentBidGhs + minIncrementGhs;
 
@@ -78,15 +81,15 @@ class LiveAuction extends Equatable {
   }
 
   bool get isOpen {
-    if (status != 'open') return false;
+    if (status != 'open' || isSold) return false;
     final left = timeLeft;
-    return left == null || left > Duration.zero;
+    return left != null && left > Duration.zero;
   }
 
   bool get isSold => status == 'sold' || orderId != null;
 
-  /// Closed without a sale — product stays on Auctions (not history).
-  bool get remainsOnAuctions => !isSold;
+  /// Only a clock that is still running belongs on Auctions.
+  bool get remainsOnAuctions => isOpen;
 
   bool get needsFinalize =>
       orderId == null &&
@@ -131,6 +134,8 @@ class LiveAuction extends Equatable {
             const [],
         orderId: json['orderId'] as String?,
         askingPriceGhs: (json['askingPriceGhs'] as num?)?.toDouble(),
+        durationSeconds: ((json['durationSeconds'] as num?)?.toInt() ?? 30)
+            .clamp(1, 30),
       );
 
   Map<String, dynamic> toJson() => {
@@ -148,6 +153,7 @@ class LiveAuction extends Equatable {
         'recentBids': recentBids.map((b) => b.toJson()).toList(),
         if (orderId != null) 'orderId': orderId,
         if (askingPriceGhs != null) 'askingPriceGhs': askingPriceGhs,
+        'durationSeconds': durationSeconds,
       };
 
   LiveAuction copyWith({
@@ -161,6 +167,7 @@ class LiveAuction extends Equatable {
     List<AuctionBid>? recentBids,
     String? orderId,
     double? askingPriceGhs,
+    int? durationSeconds,
   }) =>
       LiveAuction(
         id: id,
@@ -177,6 +184,7 @@ class LiveAuction extends Equatable {
         recentBids: recentBids ?? this.recentBids,
         orderId: orderId ?? this.orderId,
         askingPriceGhs: askingPriceGhs ?? this.askingPriceGhs,
+        durationSeconds: durationSeconds ?? this.durationSeconds,
       );
 
   @override
@@ -230,6 +238,7 @@ class LiveStream extends Equatable {
     this.endedAt,
     this.recordingUrl,
     this.productIds = const [],
+    this.productQuantities = const {},
     this.pinnedProductId,
     this.hosts = const [],
     this.auction,
@@ -252,6 +261,8 @@ class LiveStream extends Equatable {
   final String? endedAt;
   final String? recordingUrl;
   final List<String> productIds;
+  /// Units of each product offered on this live (remaining).
+  final Map<String, int> productQuantities;
   final String? pinnedProductId;
   final List<StreamHost> hosts;
   final LiveAuction? auction;
@@ -260,7 +271,22 @@ class LiveStream extends Equatable {
   final bool isMultiHost;
   final bool replayAvailable;
 
-  bool get isLive => status == 'live';
+  bool get isLive =>
+      status == 'live' && (endedAt == null || endedAt!.trim().isEmpty);
+
+  /// Open bidding on a show that is actually live — closed / unsold lots stay off Auctions.
+  bool get isLiveAuction => isLive && auction != null && auction!.isOpen;
+
+  /// Clock is running or the host can still extend — otherwise treat as a fixed-price sale.
+  bool get hasActiveAuction =>
+      auction != null && (auction!.isOpen || auction!.awaitingExtend);
+
+  /// Remaining units for sale on this show. Falls back to [fallback] for older streams.
+  int offeredQty(String productId, {int fallback = 0}) {
+    final qty = productQuantities[productId];
+    if (qty != null) return qty;
+    return fallback;
+  }
 
   factory LiveStream.fromJson(Map<String, dynamic> json) => LiveStream(
         id: json['id'] as String,
@@ -276,6 +302,7 @@ class LiveStream extends Equatable {
         endedAt: json['endedAt'] as String?,
         recordingUrl: json['recordingUrl'] as String?,
         productIds: (json['productIds'] as List?)?.cast<String>() ?? const [],
+        productQuantities: parseProductQuantities(json['productQuantities']),
         pinnedProductId: json['pinnedProductId'] as String?,
         hosts: (json['hosts'] as List?)
                 ?.map((e) => StreamHost.fromJson(Map<String, dynamic>.from(e as Map)))
@@ -304,6 +331,7 @@ class LiveStream extends Equatable {
         if (endedAt != null) 'endedAt': endedAt,
         if (recordingUrl != null) 'recordingUrl': recordingUrl,
         'productIds': productIds,
+        if (productQuantities.isNotEmpty) 'productQuantities': productQuantities,
         if (pinnedProductId != null) 'pinnedProductId': pinnedProductId,
         'hosts': hosts.map((h) => h.toJson()).toList(),
         if (auction != null) 'auction': auction!.toJson(),
@@ -320,6 +348,7 @@ class LiveStream extends Equatable {
     String? endedAt,
     String? pinnedProductId,
     List<String>? productIds,
+    Map<String, int>? productQuantities,
     LiveAuction? auction,
     bool clearPinned = false,
     bool clearAuction = false,
@@ -339,6 +368,7 @@ class LiveStream extends Equatable {
         endedAt: endedAt ?? this.endedAt,
         recordingUrl: recordingUrl,
         productIds: productIds ?? this.productIds,
+        productQuantities: productQuantities ?? this.productQuantities,
         pinnedProductId:
             clearPinned ? null : (pinnedProductId ?? this.pinnedProductId),
         hosts: hosts,
@@ -350,7 +380,18 @@ class LiveStream extends Equatable {
       );
 
   @override
-  List<Object?> get props => [id, status, viewerCount, pinnedProductId, auction];
+  List<Object?> get props =>
+      [id, status, viewerCount, pinnedProductId, auction, productQuantities];
+}
+
+Map<String, int> parseProductQuantities(dynamic raw) {
+  if (raw is! Map) return const {};
+  final out = <String, int>{};
+  raw.forEach((key, value) {
+    final n = value is num ? value.toInt() : int.tryParse('$value');
+    if (n != null && n >= 0) out['$key'] = n;
+  });
+  return out;
 }
 
 class ChatMessage extends Equatable {

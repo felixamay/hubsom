@@ -3,10 +3,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/constants/app_constants.dart';
 import '../../core/providers/core_providers.dart';
+import '../../core/services/place_lookup.dart';
 import '../../core/services/product_photo_compress.dart';
 import '../../core/services/product_photo_picker.dart';
 import '../../core/theme/hubsom_colors.dart';
+import '../../models/user.dart';
+import '../../widgets/gps_pin_card.dart';
 import '../../widgets/hubsom_image.dart';
 
 class SellerStorePage extends ConsumerStatefulWidget {
@@ -18,12 +22,19 @@ class SellerStorePage extends ConsumerStatefulWidget {
 class _SellerStorePageState extends ConsumerState<SellerStorePage> {
   final _name = TextEditingController();
   final _bio = TextEditingController();
+  final _address = TextEditingController();
   final _city = TextEditingController();
+  String _region = AppConstants.defaultRegion;
   String _avatar = '';
+  bool _storeReady = false;
   bool _busy = false;
   bool _picking = false;
   String? _error;
   String? _savedHint;
+  GeoLocation? _gps;
+  String? _placeLabel;
+  bool _gpsBusy = false;
+  String? _gpsError;
 
   static const _maxStoredBytes = 450_000;
 
@@ -38,8 +49,25 @@ class _SellerStorePageState extends ConsumerState<SellerStorePage> {
     if (store != null && mounted) {
       _name.text = store.name;
       _bio.text = store.bio;
+      _address.text = store.address;
       _city.text = store.city;
-      setState(() => _avatar = store.avatar);
+      setState(() {
+        _avatar = store.avatar;
+        _region = store.region.trim().isEmpty
+            ? AppConstants.defaultRegion
+            : store.region.trim();
+        _storeReady = true;
+        if (store.latitude != null && store.longitude != null) {
+          _gps = GeoLocation(
+            latitude: store.latitude!,
+            longitude: store.longitude!,
+            source: 'saved',
+          );
+        }
+        _placeLabel = store.displayLocation.isEmpty ? null : store.displayLocation;
+      });
+    } else if (mounted) {
+      setState(() => _storeReady = true);
     }
   }
 
@@ -47,6 +75,7 @@ class _SellerStorePageState extends ConsumerState<SellerStorePage> {
   void dispose() {
     _name.dispose();
     _bio.dispose();
+    _address.dispose();
     _city.dispose();
     super.dispose();
   }
@@ -87,7 +116,42 @@ class _SellerStorePageState extends ConsumerState<SellerStorePage> {
     }
   }
 
+  Future<void> _useGps() async {
+    setState(() {
+      _gpsBusy = true;
+      _gpsError = null;
+    });
+    try {
+      final pin = await ref.read(locationServiceProvider).current();
+      final place = await PlaceLookup.reverse(pin);
+      if (!mounted) return;
+      if (_address.text.trim().isEmpty && place.line1.isNotEmpty) {
+        _address.text = place.line1;
+      }
+      if (_city.text.trim().isEmpty && place.city.isNotEmpty) {
+        _city.text = place.city;
+      }
+      if (place.region.isNotEmpty) {
+        _region = place.region;
+      }
+      setState(() {
+        _gps = pin;
+        _placeLabel = place.displayLine;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _gpsError = '$e');
+    } finally {
+      if (mounted) setState(() => _gpsBusy = false);
+    }
+  }
+
   Future<void> _save() async {
+    if (_gps == null) {
+      setState(() => _error = 'Allow store location so riders can navigate to pickup.');
+      await _useGps();
+      if (_gps == null) return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -96,9 +160,17 @@ class _SellerStorePageState extends ConsumerState<SellerStorePage> {
     try {
       await ref.read(sellerRepositoryProvider).updateStore({
         'name': _name.text.trim(),
-        'city': _city.text.trim(),
+        'address': _address.text.trim(),
+        'city': _city.text.trim().isEmpty
+            ? AppConstants.defaultCity
+            : _city.text.trim(),
+        'region': _region.trim().isEmpty
+            ? AppConstants.defaultRegion
+            : _region.trim(),
         'bio': _bio.text.trim(),
         'avatar': _avatar,
+        if (_gps != null) 'latitude': _gps!.latitude,
+        if (_gps != null) 'longitude': _gps!.longitude,
       });
       await ref.read(authStateProvider.notifier).refresh();
       if (!mounted) return;
@@ -236,12 +308,64 @@ class _SellerStorePageState extends ConsumerState<SellerStorePage> {
             controller: _name,
             decoration: const InputDecoration(labelText: 'Store name'),
           ),
+          const SizedBox(height: 20),
+          Text(
+            'Store location',
+            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w800,
+                  color: HubsomColors.forest,
+                ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Shown on your public store and sent to Huber riders so they can navigate to pickup with GPS.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 12),
+          GpsPinCard(
+            title: 'Store address',
+            pin: _gps,
+            address: _placeLabel,
+            busy: _gpsBusy,
+            error: _gpsError,
+            onUseLocation: _useGps,
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _address,
+            textCapitalization: TextCapitalization.words,
+            decoration: const InputDecoration(
+              labelText: 'Street / area',
+              hintText: 'e.g. Osu Oxford Street',
+            ),
+          ),
           const SizedBox(height: 8),
           TextField(
             controller: _city,
-            decoration: const InputDecoration(labelText: 'City'),
+            textCapitalization: TextCapitalization.words,
+            decoration: const InputDecoration(
+              labelText: 'City / town',
+              hintText: AppConstants.defaultCity,
+            ),
           ),
           const SizedBox(height: 8),
+          DropdownButtonFormField<String>(
+            key: ValueKey('region-$_region-$_storeReady'),
+            initialValue: _region,
+            decoration: const InputDecoration(labelText: 'Region'),
+            items: [
+              for (final r in {
+                ...AppConstants.ghanaRegions,
+                if (_region.isNotEmpty) _region,
+              })
+                DropdownMenuItem(value: r, child: Text(r)),
+            ],
+            onChanged: (value) {
+              if (value == null) return;
+              setState(() => _region = value);
+            },
+          ),
+          const SizedBox(height: 16),
           TextField(
             controller: _bio,
             decoration: const InputDecoration(labelText: 'Bio'),

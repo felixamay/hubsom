@@ -10,9 +10,13 @@ import '../../models/seller.dart';
 import '../../models/shop_video.dart';
 import '../../models/stream.dart';
 import '../../models/user.dart';
+import 'admin_treasury_store.dart';
 import 'cloud_store.dart';
 import 'local_huber_store.dart';
 import 'local_store.dart';
+import 'shop_video_cloud.dart';
+import 'shop_video_merge.dart';
+import 'storage_media.dart';
 
 /// Device-local products / sellers / live shows when Firebase Hosting has no API.
 class LocalCommerceStore {
@@ -28,6 +32,8 @@ class LocalCommerceStore {
   static const _timelineKey = 'localTimelinePosts';
   static const _reviewsKey = 'localProductReviews';
   static const _shopVideosKey = 'localShopVideos';
+  static const _videoSavesKey = 'localVideoSaves';
+  static const _sellerFollowersKey = 'localSellerFollowers';
   static const _uuid = Uuid();
 
   /// Wipe local commerce (keeps auth vault / cart / session).
@@ -59,6 +65,14 @@ class LocalCommerceStore {
   static Seller? getSeller(String idOrSlug) {
     for (final s in listSellers()) {
       if (s.id == idOrSlug || s.slug == idOrSlug) return s;
+    }
+    return null;
+  }
+
+  static Seller? getSellerByOwnerUserId(String userId) {
+    if (userId.isEmpty) return null;
+    for (final s in listSellers()) {
+      if (s.ownerUserId == userId) return s;
     }
     return null;
   }
@@ -105,16 +119,93 @@ class LocalCommerceStore {
     return seller;
   }
 
+  /// Followers of a seller store (user accounts that tapped Follow).
+  static List<Map<String, dynamic>> listFollowers(String sellerId) {
+    final map = _sellerFollowersMap();
+    final raw = map[sellerId];
+    if (raw is! List) return <Map<String, dynamic>>[];
+    final rows = raw
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    rows.sort((a, b) => '${b['at']}'.compareTo('${a['at']}'));
+    return rows;
+  }
+
+  static int followerCount(String sellerId) {
+    // Prefer the follow graph — seller.followers can be stale from API/cache.
+    final listed = listFollowers(sellerId).length;
+    if (listed > 0) return listed;
+    return getSeller(sellerId)?.followers ?? 0;
+  }
+
+  static bool isFollowedBy(String sellerId, String userId) {
+    return listFollowers(sellerId).any((e) => '${e['userId']}' == userId);
+  }
+
+  /// Record follow/unfollow and keep seller.followers in sync.
+  static Future<int> setSellerFollowedBy({
+    required String sellerId,
+    required HubsomUser follower,
+    required bool following,
+  }) async {
+    final map = _sellerFollowersMap();
+    final rows = listFollowers(sellerId);
+    rows.removeWhere((e) => '${e['userId']}' == follower.id);
+    if (following) {
+      rows.insert(0, {
+        'userId': follower.id,
+        'name': follower.name,
+        'image': follower.image,
+        'email': follower.email,
+        'at': DateTime.now().toUtc().toIso8601String(),
+      });
+    }
+    map[sellerId] = await StorageMedia.externalizeTree(rows) as List;
+    await LocalStore.setString(_sellerFollowersKey, jsonEncode(map));
+
+    // Keep every local seller row for this id (and slug aliases) in sync.
+    final sellers = listSellers();
+    var touched = false;
+    for (var i = 0; i < sellers.length; i++) {
+      final s = sellers[i];
+      if (s.id == sellerId || s.slug == sellerId) {
+        sellers[i] = s.copyWith(followers: rows.length);
+        touched = true;
+      }
+    }
+    if (touched) {
+      await _writeList(_sellersKey, sellers.map((s) => s.toJson()).toList());
+    }
+    return rows.length;
+  }
+
+  static Map<String, dynamic> _sellerFollowersMap() {
+    final raw = LocalStore.getString(_sellerFollowersKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      return Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    } catch (_) {
+      return {};
+    }
+  }
+
   // --- products ---
+
+  static List<Product> _allProducts() => _readList(_productsKey)
+      .map((e) => Product.fromJson(Map<String, dynamic>.from(e as Map)))
+      .toList();
 
   static List<Product> listProducts({
     String? category,
     String? q,
     String? sellerId,
+    bool includeAuctionLots = false,
   }) {
-    var list = _readList(_productsKey)
-        .map((e) => Product.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList();
+    var list = _allProducts();
+    if (!includeAuctionLots) {
+      list = list.where((p) => !p.isAuctionLot).toList();
+    }
     if (category != null && category.isNotEmpty) {
       list = list.where((p) => p.category == category).toList();
     }
@@ -136,7 +227,7 @@ class LocalCommerceStore {
   }
 
   static Product? getProduct(String idOrSlug) {
-    for (final p in listProducts()) {
+    for (final p in _allProducts()) {
       if (p.id == idOrSlug || p.slug == idOrSlug) return p;
     }
     return null;
@@ -148,16 +239,17 @@ class LocalCommerceStore {
     required String description,
     required String category,
     required double priceGhs,
+    double shipmentFeeGhs = 0,
+    List<String> shipmentZoneCities = const [],
+    double outOfRegionShipmentFeeGhs = 0,
     required int stock,
     List<String> images = const [],
-    List<String> supports = const [
-      'buy-now',
-      'store-listing',
-      'live-selling',
-      'live-auction',
-    ],
+    List<String>? supports,
     bool hasDemoVideo = false,
     String? demoVideoUrl,
+    FlashSale? flashSale,
+    double? compareAtGhs,
+    bool auctionOnly = false,
   }) async {
     if (images.length < 3) {
       throw StateError('Upload at least 3 product photos before publishing');
@@ -175,24 +267,37 @@ class LocalCommerceStore {
       description: description,
       category: category,
       priceGhs: priceGhs,
+      shipmentFeeGhs: shipmentFeeGhs < 0 ? 0 : shipmentFeeGhs,
+      shipmentZoneCities: shipmentZoneCities
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      outOfRegionShipmentFeeGhs:
+          outOfRegionShipmentFeeGhs < 0 ? 0 : outOfRegionShipmentFeeGhs,
+      compareAtGhs: compareAtGhs,
       images: images,
       sellerId: seller.id,
       stock: stock,
-      supports: supports,
+      supports: supports ??
+          (auctionOnly
+              ? const ['live-auction']
+              : const ['buy-now', 'store-listing', 'live-selling']),
       hasDemoVideo: hasDemoVideo,
       demoVideoUrl: demoVideoUrl,
+      flashSale: auctionOnly ? null : flashSale,
+      auctionOnly: auctionOnly,
     );
-    final products = listProducts();
+    final products = _allProducts();
     products.insert(0, product);
     await _writeList(_productsKey, products.map((p) => p.toJson()).toList());
-    return product;
+    return getProduct(id) ?? product;
   }
 
   static Future<Product> updateProduct(Product product) async {
     if (product.images.length < 3) {
       throw StateError('Keep at least 3 product photos');
     }
-    final products = listProducts();
+    final products = _allProducts();
     final idx = products.indexWhere((p) => p.id == product.id);
     if (idx < 0) {
       throw StateError('Product not found');
@@ -203,7 +308,7 @@ class LocalCommerceStore {
   }
 
   static Future<void> deleteProduct(String productId) async {
-    final products = listProducts();
+    final products = _allProducts();
     products.removeWhere((p) => p.id == productId);
     await _writeList(_productsKey, products.map((p) => p.toJson()).toList());
 
@@ -242,6 +347,10 @@ class LocalCommerceStore {
     });
     return list;
   }
+
+  /// Auctions page / Home strip — live open lots only.
+  static List<LiveStream> listLiveAuctions() =>
+      listStreams().where((s) => s.isLiveAuction).toList();
 
   static LiveStream? getStream(String id) {
     for (final s in listStreams()) {
@@ -308,15 +417,95 @@ class LocalCommerceStore {
     return null;
   }
 
+  static const _maxEndedStreams = 8;
+
+  static LiveStream _compactStream(LiveStream s) => LiveStream(
+        id: s.id,
+        title: s.title,
+        description: s.description,
+        sellerId: s.sellerId,
+        status: s.status,
+        channelName: s.channelName,
+        cover: s.isLive ? StorageMedia.persistable(s.cover) : '',
+        viewerCount: s.viewerCount,
+        peakViewers: s.peakViewers,
+        startedAt: s.startedAt,
+        endedAt: s.endedAt,
+        recordingUrl: s.recordingUrl,
+        productIds: s.productIds,
+        productQuantities: s.productQuantities,
+        pinnedProductId: s.pinnedProductId,
+        hosts: [
+          for (final h in s.hosts)
+            StreamHost(
+              id: h.id,
+              name: h.name,
+              role: h.role,
+              avatar: StorageMedia.persistable(h.avatar),
+            ),
+        ],
+        auction: s.auction,
+        categories: s.categories,
+        latencyMs: s.latencyMs,
+        isMultiHost: s.isMultiHost,
+        replayAvailable: s.replayAvailable,
+      );
+
+  static List<LiveStream> _pruneStreams(List<LiveStream> streams) {
+    final live = streams.where((s) => s.isLive).toList();
+    final ended = streams.where((s) => !s.isLive).toList()
+      ..sort((a, b) => (b.startedAt ?? '').compareTo(a.startedAt ?? ''));
+    return [...live, ...ended.take(_maxEndedStreams)];
+  }
+
+  static Future<void> _trimStaleLiveExtras(Set<String> keepIds) async {
+    try {
+      final chat = _chatMap();
+      chat.removeWhere((id, _) => !keepIds.contains(id));
+      await _saveChat(chat);
+    } catch (_) {}
+    try {
+      final raw = LocalStore.getString(_reactionsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final map = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+        map.removeWhere((id, _) => !keepIds.contains(id));
+        await LocalStore.setString(_reactionsKey, jsonEncode(map));
+      }
+    } catch (_) {}
+  }
+
   static Future<void> _saveStreams(List<LiveStream> streams) async {
-    await _writeList(_streamsKey, streams.map((s) => s.toJson()).toList());
+    var next = _pruneStreams(streams.map(_compactStream).toList());
+    Future<void> write() =>
+        _writeList(_streamsKey, next.map((s) => s.toJson()).toList());
+    try {
+      await write();
+      return;
+    } catch (e) {
+      if (!'$e'.toLowerCase().contains('quota')) rethrow;
+    }
+    next = next.where((s) => s.isLive).toList();
+    await _trimStaleLiveExtras({for (final s in next) s.id});
+    await LocalStore.reclaimQuota();
+    try {
+      await write();
+      return;
+    } catch (e) {
+      if (!'$e'.toLowerCase().contains('quota')) rethrow;
+    }
+    if (next.isNotEmpty) {
+      next = [next.first];
+      await write();
+    }
   }
 
   static Future<LiveStream> createStream({
     required HubsomUser user,
     required String title,
     String description = '',
+    required String cover,
     required List<String> productIds,
+    Map<String, int>? productQuantities,
     String? pinnedProductId,
     String? auctionProductId,
     double startingBidGhs = 50,
@@ -333,6 +522,28 @@ class LocalCommerceStore {
         .toList();
     if (owned.isEmpty) {
       throw StateError('Select at least one of your products for the show');
+    }
+
+    final quantities = <String, int>{};
+    for (final id in owned) {
+      final product = getProduct(id)!;
+      final requested = productQuantities?[id];
+      if (requested != null) {
+        if (requested < 1) {
+          throw StateError('Set a quantity of at least 1 for ${product.name}');
+        }
+        if (requested > product.stock) {
+          throw StateError(
+            '${product.name} only has ${product.stock} in stock',
+          );
+        }
+        quantities[id] = requested;
+      } else {
+        if (product.stock < 1) {
+          throw StateError('${product.name} is out of stock');
+        }
+        quantities[id] = product.stock;
+      }
     }
 
     final pin = pinnedProductId != null && owned.contains(pinnedProductId)
@@ -360,7 +571,13 @@ class LocalCommerceStore {
             .toIso8601String(),
         status: 'open',
         askingPriceGhs: ask,
+        durationSeconds: durationSecs,
       );
+    }
+
+    final persistedCover = await _persistLiveCover(cover);
+    if (persistedCover.isEmpty) {
+      throw StateError('Add a thumbnail for Watch live and Live now');
     }
 
     final id = 'live-${_uuid.v4().substring(0, 8)}';
@@ -372,20 +589,19 @@ class LocalCommerceStore {
       sellerId: seller.id,
       status: 'live',
       channelName: 'hubsom-$id',
-      cover: getProduct(pin)?.images.isNotEmpty == true
-          ? getProduct(pin)!.images.first
-          : '',
+      cover: persistedCover,
       viewerCount: 1,
       peakViewers: 1,
       startedAt: now,
       productIds: owned,
+      productQuantities: quantities,
       pinnedProductId: pin,
       hosts: [
         StreamHost(
           id: user.id,
           name: user.name,
           role: 'host',
-          avatar: user.image ?? '',
+          avatar: StorageMedia.persistable(user.image),
         ),
       ],
       auction: auction,
@@ -414,12 +630,16 @@ class LocalCommerceStore {
         role: user.role == 'buyer' ? 'both' : user.role,
         sellerId: seller.id,
         huberId: user.huberId,
-      followingSellerIds: user.followingSellerIds,
-      savedProductIds: user.savedProductIds,
-      likedProductIds: user.likedProductIds,
-      addresses: user.addresses,
+        followingSellerIds: user.followingSellerIds,
+        savedProductIds: user.savedProductIds,
+        likedProductIds: user.likedProductIds,
+        likedVideoIds: user.likedVideoIds,
+        savedVideoIds: user.savedVideoIds,
+        addresses: user.addresses,
         emailVerified: user.emailVerified,
         walletBalanceGhs: user.walletBalanceGhs,
+        giftPoints: user.giftPoints,
+        giftEarningsGhs: user.giftEarningsGhs,
       );
       await LocalStore.setUserJson(jsonEncode(patched.toJson()));
     }
@@ -433,6 +653,7 @@ class LocalCommerceStore {
     int? viewerCount,
     LiveAuction? auction,
     List<String>? productIds,
+    Map<String, int>? productQuantities,
     bool end = false,
   }) async {
     final streams = listStreams();
@@ -455,6 +676,7 @@ class LocalCommerceStore {
         peakViewers: viewers > s.peakViewers ? viewers : s.peakViewers,
         auction: auction,
         productIds: productIds,
+        productQuantities: productQuantities,
       );
     }
     streams[idx] = s;
@@ -466,6 +688,7 @@ class LocalCommerceStore {
     required String streamId,
     required HubsomUser user,
     required List<String> productIds,
+    Map<String, int>? quantities,
   }) async {
     final stream = getStream(streamId);
     if (stream == null || !stream.isLive) {
@@ -482,7 +705,151 @@ class LocalCommerceStore {
       throw StateError('Select products from your catalog');
     }
     final merged = <String>{...stream.productIds, ...owned}.toList();
-    return updateStream(streamId, productIds: merged);
+    final qtys = Map<String, int>.from(stream.productQuantities);
+    for (final id in owned) {
+      final product = getProduct(id);
+      final requested = quantities?[id] ?? product?.stock ?? 1;
+      final max = product?.stock ?? requested;
+      if (requested < 1) {
+        throw StateError('Set a quantity of at least 1 before adding');
+      }
+      if (max < 1) {
+        throw StateError('${product?.name ?? 'Product'} is out of stock');
+      }
+      qtys[id] = requested.clamp(1, max);
+    }
+    return updateStream(
+      streamId,
+      productIds: merged,
+      productQuantities: qtys,
+    );
+  }
+
+  /// Consume one (or more) live units when a viewer buys from the show.
+  static Future<LiveStream> decrementLiveQuantity({
+    required String streamId,
+    required String productId,
+    int by = 1,
+  }) async {
+    final stream = getStream(streamId);
+    if (stream == null || !stream.isLive) {
+      throw StateError('Live show not found');
+    }
+    final catalogStock = getProduct(productId)?.stock ?? 0;
+    final current = stream.offeredQty(productId, fallback: catalogStock);
+    if (current < by) {
+      throw StateError('Sold out on this live');
+    }
+    final next = Map<String, int>.from(stream.productQuantities);
+    next[productId] = current - by;
+    final updated = await updateStream(streamId, productQuantities: next);
+    if (updated == null) throw StateError('Live show not found');
+    return updated;
+  }
+
+  /// Start (or switch to) an auction on a catalog product without ending the live.
+  static Future<LiveStream> startAuctionOnLive({
+    required String streamId,
+    required HubsomUser user,
+    required String productId,
+    double? startingBidGhs,
+    double? askingPriceGhs,
+    int durationSeconds = 30,
+  }) async {
+    final stream = getStream(streamId);
+    if (stream == null || !stream.isLive) {
+      throw StateError('Go live first to start an auction.');
+    }
+    final seller = await ensureSellerForUser(user);
+    if (stream.sellerId != seller.id) {
+      throw StateError('Only the host can start an auction.');
+    }
+    final product = getProduct(productId);
+    if (product == null || product.sellerId != seller.id) {
+      throw StateError('Auction items must come from your catalog.');
+    }
+
+    final current = stream.auction;
+    if (current != null &&
+        current.productId == productId &&
+        (current.isOpen || current.awaitingExtend)) {
+      throw StateError('This item is already on auction.');
+    }
+
+    // Close the previous lot without ending the show.
+    if (current != null && current.orderId == null && current.status != 'sold') {
+      if (current.isOpen) {
+        await updateStream(
+          streamId,
+          auction: current.copyWith(
+            endsAt: DateTime.now()
+                .toUtc()
+                .subtract(const Duration(seconds: 1))
+                .toIso8601String(),
+          ),
+        );
+      }
+      await finalizeAuction(streamId, autoRelist: false);
+    }
+
+    final liveAfterSwitch = getStream(streamId) ?? stream;
+    var offered = liveAfterSwitch.offeredQty(
+      productId,
+      fallback: product.stock,
+    );
+    if (offered < 1) {
+      final qtys = Map<String, int>.from(liveAfterSwitch.productQuantities);
+      qtys[productId] = 1;
+      await updateStream(streamId, productQuantities: qtys);
+    }
+
+    final live = getStream(streamId) ?? stream;
+    final productIds = <String>{...live.productIds, productId}.toList();
+    final qtys = Map<String, int>.from(live.productQuantities);
+    if (!qtys.containsKey(productId)) {
+      qtys[productId] = product.stock < 1 ? 1 : product.stock;
+    }
+    final start =
+        (startingBidGhs != null && startingBidGhs > 0)
+            ? startingBidGhs
+            : product.priceGhs * 0.5;
+    final ask =
+        (askingPriceGhs != null && askingPriceGhs > 0)
+            ? askingPriceGhs
+            : product.priceGhs;
+    final durationSecs = durationSeconds.clamp(1, 30);
+
+    final auction = LiveAuction(
+      id: 'auction-${_uuid.v4().substring(0, 8)}',
+      productId: productId,
+      startingBidGhs: start,
+      currentBidGhs: start,
+      minIncrementGhs: (start * 0.05).clamp(1, 50),
+      endsAt: DateTime.now()
+          .add(Duration(seconds: durationSecs))
+          .toUtc()
+          .toIso8601String(),
+      status: 'open',
+      askingPriceGhs: ask,
+      durationSeconds: durationSecs,
+    );
+
+    final updated = await updateStream(
+      streamId,
+      productIds: productIds,
+      productQuantities: qtys,
+      pinnedProductId: productId,
+      auction: auction,
+    );
+    if (updated == null) throw StateError('Live show not found');
+
+    await sendChat(
+      streamId: streamId,
+      user: user,
+      text:
+          '🔨 ${product.name} is now on auction — starting ${start.toStringAsFixed(0)} GHS',
+    );
+    return updated;
   }
 
   /// Restart the auction clock (e.g. when asking price was not met).
@@ -577,7 +944,10 @@ class LocalCommerceStore {
   }
 
   /// When the auction clock hits zero with a winner, create a seller order once.
-  static Future<Order?> finalizeAuction(String streamId) async {
+  static Future<Order?> finalizeAuction(
+    String streamId, {
+    bool autoRelist = true,
+  }) async {
     final stream = getStream(streamId);
     if (stream == null || stream.auction == null) return null;
     var auction = stream.auction!;
@@ -660,11 +1030,117 @@ class LocalCommerceStore {
       createdAt: DateTime.now().toUtc().toIso8601String(),
     );
     await LocalHuberStore.saveOrder(order);
+    try {
+      await AdminTreasuryStore.recordPaidOrder(order);
+    } catch (_) {}
     await updateStream(
       streamId,
       auction: auction.copyWith(status: 'sold', orderId: orderId),
     );
+    final winnerName = auction.highestBidder?.trim();
+    if (winnerName != null && winnerName.isNotEmpty) {
+      final hostName = stream.hosts.isNotEmpty && stream.hosts.first.name.isNotEmpty
+          ? stream.hosts.first.name
+          : 'Hubsom Live';
+      final hostId =
+          stream.hosts.isNotEmpty ? stream.hosts.first.id : 'hubsom-live';
+      try {
+        await sendChat(
+          streamId: streamId,
+          user: HubsomUser(
+            id: hostId,
+            email: 'live@hubsom.com',
+            name: hostName,
+            role: 'seller',
+          ),
+          text:
+              '🏆 $winnerName won ${product?.name ?? 'the lot'} — ${price.toStringAsFixed(0)} GHS',
+        );
+      } catch (_) {}
+    }
+    await _consumeLiveQuantity(
+      streamId: streamId,
+      productId: auction.productId,
+    );
+    if (autoRelist) {
+      await _relistSameProductAuction(streamId, sold: auction);
+    }
     return order;
+  }
+
+  static Future<void> _consumeLiveQuantity({
+    required String streamId,
+    required String productId,
+  }) async {
+    final stream = getStream(streamId);
+    if (stream == null) return;
+    final current = stream.offeredQty(
+      productId,
+      fallback: getProduct(productId)?.stock ?? 0,
+    );
+    final next = Map<String, int>.from(stream.productQuantities);
+    next[productId] = current <= 1 ? 0 : current - 1;
+    await updateStream(streamId, productQuantities: next);
+  }
+
+  /// After a sold lot, put the next unit of the same product on auction.
+  static Future<LiveStream?> _relistSameProductAuction(
+    String streamId, {
+    required LiveAuction sold,
+  }) async {
+    final stream = getStream(streamId);
+    if (stream == null || !stream.isLive) return null;
+    final remaining = stream.offeredQty(sold.productId, fallback: 0);
+    if (remaining < 1) return null;
+    final product = getProduct(sold.productId);
+    if (product == null) return null;
+
+    final secs = sold.durationSeconds.clamp(1, 30);
+    final start = sold.startingBidGhs > 0
+        ? sold.startingBidGhs
+        : product.priceGhs * 0.5;
+    final nextLot = LiveAuction(
+      id: 'auction-${_uuid.v4().substring(0, 8)}',
+      productId: sold.productId,
+      startingBidGhs: start,
+      currentBidGhs: start,
+      minIncrementGhs: sold.minIncrementGhs > 0
+          ? sold.minIncrementGhs
+          : (start * 0.05).clamp(1, 50),
+      endsAt: DateTime.now()
+          .add(Duration(seconds: secs))
+          .toUtc()
+          .toIso8601String(),
+      status: 'open',
+      askingPriceGhs: sold.askingPriceGhs,
+      durationSeconds: secs,
+    );
+    final updated = await updateStream(
+      streamId,
+      auction: nextLot,
+      pinnedProductId: sold.productId,
+    );
+    if (updated == null) return null;
+    final hostName =
+        stream.hosts.isNotEmpty && stream.hosts.first.name.isNotEmpty
+            ? stream.hosts.first.name
+            : 'Hubsom Live';
+    final hostId =
+        stream.hosts.isNotEmpty ? stream.hosts.first.id : 'hubsom-live';
+    try {
+      await sendChat(
+        streamId: streamId,
+        user: HubsomUser(
+          id: hostId,
+          email: 'live@hubsom.com',
+          name: hostName,
+          role: 'seller',
+        ),
+        text:
+            '🔨 Next ${product.name} on auction — $remaining left · starting ${start.toStringAsFixed(0)} GHS',
+      );
+    } catch (_) {}
+    return updated;
   }
 
   // --- chat ---
@@ -882,6 +1358,8 @@ class LocalCommerceStore {
       id: 'post-${_uuid.v4().substring(0, 8)}',
       authorId: author.id,
       authorName: author.name,
+      authorImage: author.image,
+      type: 'product',
       productId: product.id,
       productName: product.name,
       productImage: product.images.isNotEmpty ? product.images.first : null,
@@ -890,12 +1368,100 @@ class LocalCommerceStore {
           : caption.trim(),
       createdAt: DateTime.now().toUtc().toIso8601String(),
     );
+    return _insertTimelinePost(post);
+  }
+
+  static Future<TimelinePost> shareVideoToTimeline({
+    required ShopVideo video,
+    required HubsomUser author,
+    Product? linkedProduct,
+    String caption = '',
+    bool syncCloud = true,
+  }) async {
+    final post = TimelinePost(
+      id: 'post-${_uuid.v4().substring(0, 8)}',
+      authorId: author.id,
+      authorName: author.name,
+      authorImage: author.image ?? video.authorImage,
+      type: 'video',
+      videoId: video.id,
+      videoUrl: video.videoUrl,
+      videoThumbnailUrl: video.thumbnailUrl,
+      productId: linkedProduct?.id ??
+          (video.productIds.isNotEmpty ? video.productIds.first : video.id),
+      productName: linkedProduct?.name ??
+          (video.caption.trim().isEmpty ? 'Shop video' : video.caption.trim()),
+      productImage: linkedProduct?.images.isNotEmpty == true
+          ? linkedProduct!.images.first
+          : video.authorImage,
+      caption: caption.trim().isEmpty
+          ? (video.caption.trim().isEmpty
+              ? 'Watch ${video.authorName}\'s video on Hubsom'
+              : video.caption.trim())
+          : caption.trim(),
+      createdAt: DateTime.now().toUtc().toIso8601String(),
+    );
+    return _insertTimelinePost(post, syncCloud: syncCloud);
+  }
+
+  /// Push a timeline post to Firestore (used after a video finishes publishing
+  /// so other phones get the playable URL and a portable thumbnail).
+  static Future<void> syncTimelinePost(TimelinePost post) async {
     final rows = _readList(_timelineKey);
-    rows.insert(0, post.toJson());
-    await _writeList(_timelineKey, rows);
+    final idx = rows.indexWhere((e) => e is Map && '${e['id']}' == post.id);
+    if (idx >= 0) {
+      rows[idx] = post.toJson();
+      await _writeList(_timelineKey, rows);
+    }
     try {
       await CloudStore.upsertDocs(CloudStore.timelinePosts, [post.toJson()]);
     } catch (_) {}
+  }
+
+  static Future<TimelinePost> shareLiveToTimeline({
+    required LiveStream stream,
+    required HubsomUser author,
+    Product? product,
+    String caption = '',
+  }) async {
+    final pinId = product?.id ??
+        stream.pinnedProductId ??
+        stream.auction?.productId ??
+        '';
+    final pin = pinId.isEmpty ? product : (product ?? getProduct(pinId));
+    final image = pin?.images.isNotEmpty == true
+        ? pin!.images.first
+        : (stream.cover.trim().isEmpty ? null : stream.cover);
+    final post = TimelinePost(
+      id: 'post-${_uuid.v4().substring(0, 8)}',
+      authorId: author.id,
+      authorName: author.name,
+      authorImage: author.image,
+      type: 'live',
+      streamId: stream.id,
+      productId: pin?.id ?? pinId,
+      productName: pin?.name ?? stream.title,
+      productImage: image,
+      caption: caption.trim().isEmpty
+          ? 'Watch ${stream.title} live on Hubsom'
+          : caption.trim(),
+      createdAt: DateTime.now().toUtc().toIso8601String(),
+    );
+    return _insertTimelinePost(post);
+  }
+
+  static Future<TimelinePost> _insertTimelinePost(
+    TimelinePost post, {
+    bool syncCloud = true,
+  }) async {
+    final rows = _readList(_timelineKey);
+    rows.insert(0, post.toJson());
+    await _writeList(_timelineKey, rows);
+    if (syncCloud) {
+      try {
+        await CloudStore.upsertDocs(CloudStore.timelinePosts, [post.toJson()]);
+      } catch (_) {}
+    }
     return post;
   }
 
@@ -957,14 +1523,14 @@ class LocalCommerceStore {
     try {
       final videos = await CloudStore.listDocs(CloudStore.shopVideos);
       if (videos.isNotEmpty) {
-        final byId = <String, Map<String, dynamic>>{
+        final local = [
           for (final v in _readList(_shopVideosKey))
-            if (v is Map) '${v['id']}': Map<String, dynamic>.from(v),
-        };
-        for (final v in videos) {
-          byId['${v['id']}'] = v;
-        }
-        await _writeList(_shopVideosKey, byId.values.toList());
+            if (v is Map) Map<String, dynamic>.from(v),
+        ];
+        await _writeList(
+          _shopVideosKey,
+          mergeShopVideoDocs(local: local, incoming: videos),
+        );
       }
     } catch (_) {}
   }
@@ -1002,7 +1568,7 @@ class LocalCommerceStore {
     } catch (_) {}
 
     // Refresh product rating aggregates locally.
-    final products = listProducts();
+    final products = _allProducts();
     final idx = products.indexWhere((p) => p.id == productId);
     if (idx >= 0) {
       final all = listReviews(productId);
@@ -1037,30 +1603,195 @@ class LocalCommerceStore {
     required HubsomUser author,
     required List<String> productIds,
     String caption = '',
+    String soundTitle = '',
     String mimeType = 'video/mp4',
+    String? videoUrl,
+    String? thumbnailUrl,
+    String? id,
+    bool syncCloud = true,
   }) async {
     if (productIds.isEmpty) {
       throw StateError('Add at least one product to this video');
     }
+    final seller = await ensureSellerForUser(author);
     final video = ShopVideo(
-      id: 'vid-${_uuid.v4().substring(0, 10)}',
+      id: (id != null && id.trim().isNotEmpty)
+          ? id.trim()
+          : 'vid-${_uuid.v4().substring(0, 10)}',
       authorId: author.id,
       authorName: author.name,
+      authorImage: author.image ?? seller.avatar,
+      authorSellerId: seller.id,
       caption: caption.trim(),
+      soundTitle: soundTitle.trim().isEmpty
+          ? 'Original sound - ${author.name}'
+          : soundTitle.trim(),
       productIds: productIds,
       mimeType: mimeType,
+      shareCount: 0,
+      videoUrl: videoUrl,
+      thumbnailUrl: thumbnailUrl,
       createdAt: DateTime.now().toUtc().toIso8601String(),
     );
     final rows = _readList(_shopVideosKey);
     rows.insert(0, video.toJson());
     await _writeList(_shopVideosKey, rows);
-    try {
-      await CloudStore.upsertDocs(CloudStore.shopVideos, [video.toJson()]);
-    } catch (_) {}
+    if (syncCloud) await syncShopVideoToCloud(video);
     return video;
   }
 
+  static Future<ShopVideo?> updateShopVideo(
+    ShopVideo video, {
+    bool syncCloud = true,
+  }) async {
+    final rows = _readList(_shopVideosKey);
+    final idx = rows.indexWhere((e) {
+      if (e is! Map) return false;
+      return '${e['id']}' == video.id;
+    });
+    if (idx < 0) return null;
+    rows[idx] = video.toJson();
+    await _writeList(_shopVideosKey, rows);
+    if (syncCloud) await syncShopVideoToCloud(video);
+    return video;
+  }
+
+  /// Firestore copy of a shop video, with a thumbnail every phone can load.
+  static Future<void> syncShopVideoToCloud(ShopVideo video) async {
+    try {
+      await CloudStore.upsertDocs(
+        CloudStore.shopVideos,
+        [shopVideoCloudJson(video)],
+      );
+    } catch (_) {}
+  }
+
+  static Future<void> deleteShopVideo(String videoId) async {
+    if (videoId.isEmpty) return;
+
+    final rows = _readList(_shopVideosKey);
+    rows.removeWhere((e) => e is Map && '${e['id']}' == videoId);
+    await _writeList(_shopVideosKey, rows);
+
+    final timeline = _readList(_timelineKey);
+    final removedPostIds = <String>[];
+    timeline.removeWhere((e) {
+      if (e is! Map) return false;
+      if ('${e['videoId'] ?? ''}' != videoId) return false;
+      removedPostIds.add('${e['id']}');
+      return true;
+    });
+    await _writeList(_timelineKey, timeline);
+
+    final comments = _readList(_commentsKey);
+    final removedCommentIds = <String>[];
+    comments.removeWhere((e) {
+      if (e is! Map) return false;
+      if ('${e['productId']}' != videoId) return false;
+      removedCommentIds.add('${e['id']}');
+      return true;
+    });
+    await _writeList(_commentsKey, comments);
+
+    final likes = _likesMap();
+    if (likes.containsKey(videoId)) {
+      likes.remove(videoId);
+      await _saveLikesMap(likes);
+    }
+
+    final saves = _videoSavesMap();
+    if (saves.containsKey(videoId)) {
+      saves.remove(videoId);
+      await _saveVideoSavesMap(saves);
+    }
+
+    try {
+      await CloudStore.deleteDoc(CloudStore.shopVideos, videoId);
+      for (final id in removedPostIds) {
+        if (id.isEmpty) continue;
+        await CloudStore.deleteDoc(CloudStore.timelinePosts, id);
+      }
+      for (final id in removedCommentIds) {
+        if (id.isEmpty) continue;
+        await CloudStore.deleteDoc(CloudStore.productComments, id);
+      }
+      await CloudStore.deleteDoc(CloudStore.productLikes, videoId);
+    } catch (_) {}
+  }
+
+  static Future<int> recordVideoShare(String videoId) async {
+    final video = getShopVideo(videoId);
+    if (video == null) return 0;
+    final updated = video.copyWith(shareCount: video.shareCount + 1);
+    await updateShopVideo(updated);
+    return updated.shareCount;
+  }
+
+  static Future<int> toggleVideoSaveCount({
+    required String videoId,
+    required String userId,
+  }) async {
+    final map = _videoSavesMap();
+    final raw = Map<String, dynamic>.from(
+      (map[videoId] as Map?) ?? {'count': 0, 'userIds': <String>[]},
+    );
+    final ids = [
+      ...(raw['userIds'] as List?)?.map((e) => '$e') ?? const <String>[],
+    ];
+    if (ids.contains(userId)) {
+      ids.remove(userId);
+    } else {
+      ids.add(userId);
+    }
+    raw['userIds'] = ids;
+    raw['count'] = ids.length;
+    map[videoId] = raw;
+    await _saveVideoSavesMap(map);
+    return ids.length;
+  }
+
+  static int videoSaveCount(String videoId) {
+    final entry = _videoSavesMap()[videoId];
+    if (entry is Map) {
+      return (entry['count'] as num?)?.toInt() ??
+          ((entry['userIds'] as List?)?.length ?? 0);
+    }
+    return 0;
+  }
+
+  static bool isVideoSavedBy(String videoId, String userId) {
+    final entry = _videoSavesMap()[videoId];
+    if (entry is! Map) return false;
+    final ids = (entry['userIds'] as List?)?.map((e) => '$e').toList() ?? [];
+    return ids.contains(userId);
+  }
+
+  static Map<String, dynamic> _videoSavesMap() {
+    final raw = LocalStore.getString(_videoSavesKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      return Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> _saveVideoSavesMap(Map<String, dynamic> map) async {
+    await LocalStore.setString(_videoSavesKey, jsonEncode(map));
+  }
+
   // --- helpers ---
+
+  /// Persist a seller-picked live thumbnail as a blob ref or short URL.
+  static Future<String> _persistLiveCover(String? raw) async {
+    final v = raw?.trim() ?? '';
+    if (v.isEmpty) return '';
+    if (StorageMedia.isInlineData(v)) {
+      final stored = await StorageMedia.externalizeTree(v);
+      return StorageMedia.persistable(stored is String ? stored : '');
+    }
+    return StorageMedia.persistable(v);
+  }
 
   static List<dynamic> _readList(String key) {
     final raw = LocalStore.getString(key);
@@ -1073,6 +1804,7 @@ class LocalCommerceStore {
   }
 
   static Future<void> _writeList(String key, List<dynamic> list) async {
-    await LocalStore.setString(key, jsonEncode(list));
+    final compact = await StorageMedia.externalizeTree(list);
+    await LocalStore.setString(key, jsonEncode(compact));
   }
 }

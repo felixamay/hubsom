@@ -4,11 +4,12 @@ import 'package:uuid/uuid.dart';
 
 import '../../models/huber.dart';
 import '../../models/order.dart';
+import '../../models/seller.dart';
 import '../../models/shipment.dart';
 import '../../models/user.dart';
 import 'cloud_store.dart';
+import 'ghana_places.dart';
 import 'local_store.dart';
-import 'maps_service.dart';
 
 /// Device-local Huber riders, Hubsom offers, and deliveries when Hosting
 /// has no API. No seeded demo riders — only accounts created via sign-up.
@@ -36,6 +37,25 @@ class LocalHuberStore {
     } catch (_) {
       return [];
     }
+  }
+
+  static Seller? _sellerForShipment(String sellerId) {
+    if (sellerId.isEmpty) return null;
+    final raw = LocalStore.getString('localSellers');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final list = jsonDecode(raw) as List;
+      for (final row in list) {
+        if (row is! Map) continue;
+        final data = Map<String, dynamic>.from(row);
+        final id = '${data['id'] ?? ''}';
+        final slug = '${data['slug'] ?? ''}';
+        if (id == sellerId || slug == sellerId) {
+          return Seller.fromJson(data);
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   static Future<void> _writeList(String key, List<Map<String, dynamic>> rows) async {
@@ -102,7 +122,12 @@ class LocalHuberStore {
     return upsertProfile(created);
   }
 
-  static Future<HuberProfile> setOnline(String huberId, bool online) async {
+  static Future<HuberProfile> setOnline(
+    String huberId,
+    bool online, {
+    double? latitude,
+    double? longitude,
+  }) async {
     final profile = profileById(huberId);
     if (profile == null) {
       throw StateError('Huber profile not found');
@@ -113,6 +138,8 @@ class LocalHuberStore {
     return upsertProfile(
       profile.copyWith(
         availability: online ? 'available' : 'offline',
+        latitude: latitude,
+        longitude: longitude,
         updatedAt: DateTime.now().toUtc().toIso8601String(),
       ),
     );
@@ -171,6 +198,57 @@ class LocalHuberStore {
     return saveOrder(current.copyWith(status: status));
   }
 
+  static Future<Order> updateOrderDetails(
+    String orderId, {
+    String? status,
+    OrderShipping? shipping,
+  }) async {
+    final current = getOrder(orderId);
+    if (current == null) throw StateError('Order not found');
+    final nextShipping =
+        shipping == null ? current.shipping : resolveDestination(shipping);
+    final updated = await saveOrder(
+      current.copyWith(
+        status: status ?? current.status,
+        shipping: nextShipping,
+      ),
+    );
+    if (nextShipping != null) {
+      final now = DateTime.now().toUtc().toIso8601String();
+      for (final shipment in listShipments()) {
+        if (!shipment.orderIds.contains(orderId)) continue;
+        if (shipment.status == 'assigned' ||
+            shipment.status == 'shipped' ||
+            shipment.status == 'out_for_delivery' ||
+            shipment.status == 'delivered' ||
+            shipment.status == 'cancelled') {
+          continue;
+        }
+        await saveShipment(
+          shipment.copyWith(destination: nextShipping, updatedAt: now),
+        );
+      }
+    }
+    return updated;
+  }
+
+  static Future<Shipment> updateShipmentDetails(
+    String shipmentId, {
+    OrderShipping? destination,
+    double? offeredFeeGhs,
+  }) async {
+    final current = getShipment(shipmentId);
+    if (current == null) throw StateError('Shipment not found');
+    return saveShipment(
+      current.copyWith(
+        destination:
+            destination == null ? null : resolveDestination(destination),
+        offeredFeeGhs: offeredFeeGhs,
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
+  }
+
   static Future<void> syncOrdersForShipment(
     Shipment shipment,
     String orderStatus,
@@ -226,10 +304,38 @@ class LocalHuberStore {
     return shipment;
   }
 
+  static OrderShipping resolveDestination(OrderShipping shipping) {
+    final destPin = GhanaPlaces.resolve(
+      address: shipping.line1,
+      city: shipping.city,
+      region: shipping.region,
+      latitude: shipping.location?.latitude,
+      longitude: shipping.location?.longitude,
+    );
+    if (shipping.location != null) return shipping;
+    return OrderShipping(
+      recipientName: shipping.recipientName,
+      phone: shipping.phone,
+      line1: shipping.line1,
+      line2: shipping.line2,
+      city: shipping.city,
+      region: shipping.region,
+      notes: shipping.notes,
+      label: shipping.label,
+      location: GeoLocation(
+        latitude: destPin.latitude,
+        longitude: destPin.longitude,
+        source: 'place-fallback',
+      ),
+    );
+  }
+
   static Future<Shipment> createShipmentFromOrders({
     required List<String> orderIds,
     required String sellerId,
     required String createdByUserId,
+    double? offeredFeeGhs,
+    OrderShipping? destination,
   }) async {
     final orders = listOrders().where((o) => orderIds.contains(o.id)).toList();
     if (orders.isEmpty) {
@@ -265,24 +371,9 @@ class LocalHuberStore {
             source: 'map-pin',
           ),
         );
-    final dest = shipping.location == null
-        ? OrderShipping(
-            recipientName: shipping.recipientName,
-            phone: shipping.phone,
-            line1: shipping.line1,
-            line2: shipping.line2,
-            city: shipping.city,
-            region: shipping.region,
-            notes: shipping.notes,
-            label: shipping.label,
-            location: const GeoLocation(
-              latitude: 5.6037,
-              longitude: -0.187,
-              source: 'map-pin',
-            ),
-          )
-        : shipping;
+    final dest = resolveDestination(destination ?? shipping);
     final now = DateTime.now().toUtc().toIso8601String();
+    final fromProducts = Order.shipmentFeeFor(orders);
     final created = await saveShipment(
       Shipment(
         id: 'shp_${_uuid.v4().replaceAll('-', '').substring(0, 10)}',
@@ -291,6 +382,8 @@ class LocalHuberStore {
         orderIds: orderIds,
         items: items,
         destination: dest,
+        offeredFeeGhs:
+            offeredFeeGhs ?? (fromProducts > 0 ? fromProducts : null),
         status: 'ready',
         createdAt: now,
         updatedAt: now,
@@ -354,13 +447,46 @@ class LocalHuberStore {
     }
     final now = DateTime.now().toUtc();
     final expiresAt = now.add(offerTtl).toIso8601String();
-    final fee = preferredFeeGhs ??
-        (defaultFeeGhs + shipment.items.length * 2).clamp(15, 80).toDouble();
     final dest = shipment.destination;
-    final accra = MapsService.defaultCenter;
+    final fee = preferredFeeGhs ?? shipment.offeredFeeGhs;
+    if (fee == null || fee <= 0) {
+      throw StateError('Add a shipment fee before offering to riders');
+    }
+    if (dest.phone.trim().isEmpty) {
+      throw StateError('Add the customer phone number before offering to riders');
+    }
+    if (dest.line1.trim().isEmpty && dest.city.trim().isEmpty) {
+      throw StateError('Add the customer location before offering to riders');
+    }
+    final seller = _sellerForShipment(shipment.sellerId);
+    final pickup = GhanaPlaces.resolve(
+      address: seller?.address,
+      city: seller?.city,
+      region: seller?.region,
+      latitude: seller?.latitude,
+      longitude: seller?.longitude,
+    );
+    final pickupLabel = (seller?.address.trim().isNotEmpty == true)
+        ? seller!.address.trim()
+        : (seller?.displayLocation.isNotEmpty == true
+            ? seller!.displayLocation
+            : 'Seller pickup');
+    final pickupCity = (seller?.city.trim().isNotEmpty == true)
+        ? seller!.city.trim()
+        : 'Accra';
+    final sellerName = (seller?.name.trim().isNotEmpty == true)
+        ? seller!.name.trim()
+        : 'Hubsom seller';
     final offers = <HuberOffer>[];
     for (var i = 0; i < riders.length; i++) {
       final rider = riders[i];
+      final riderPoint = GhanaPlaces.resolve(
+        city: rider.city,
+        region: rider.region,
+        latitude: rider.latitude,
+        longitude: rider.longitude,
+      );
+      final km = GhanaPlaces.distanceKm(riderPoint, pickup);
       offers.add(
         HuberOffer(
           id: 'off_${now.millisecondsSinceEpoch.toRadixString(36)}_$i',
@@ -372,18 +498,20 @@ class LocalHuberStore {
           providerReference: 'hubsom:${shipment.id}:${rider.id}',
           createdAt: now.toIso8601String(),
           expiresAt: expiresAt,
-          sellerName: 'Hubsom seller',
-          pickupLabel: 'Hubsom seller pickup',
-          pickupCity: rider.city,
+          sellerName: sellerName,
+          pickupLabel: pickupLabel,
+          pickupCity: pickupCity,
           recipientName: dest.recipientName,
+          recipientPhone: dest.phone,
           dropoffLine1: dest.line1,
           dropoffCity: dest.city,
           itemCount: shipment.items.fold<int>(0, (s, e) => s + e.quantity),
           weightLbs: (shipment.items.length * 4).clamp(4, 40).toDouble(),
-          pickupLatitude: accra.latitude,
-          pickupLongitude: accra.longitude,
+          pickupLatitude: pickup.latitude,
+          pickupLongitude: pickup.longitude,
           dropoffLatitude: dest.location?.latitude,
           dropoffLongitude: dest.location?.longitude,
+          pickupDistanceKm: km,
         ),
       );
     }
@@ -492,6 +620,7 @@ class LocalHuberStore {
       sellerName: offer.sellerName,
       pickupAddress: '${offer.pickupLabel}, ${offer.pickupCity}',
       customerName: offer.recipientName,
+      customerPhone: offer.recipientPhone,
       dropoffAddress: '${offer.dropoffLine1}, ${offer.dropoffCity}',
       feeGhs: offer.offeredFeeGhs ?? defaultFeeGhs,
       pickupLatitude: offer.pickupLatitude,

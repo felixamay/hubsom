@@ -7,12 +7,15 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/constants/categories.dart';
 import '../../core/providers/core_providers.dart';
-import '../../core/services/product_demo_video_picker.dart';
+import '../../core/services/ghana_places.dart';
+import '../../core/services/local_commerce_store.dart';
 import '../../core/services/product_photo_compress.dart';
 import '../../core/services/product_photo_picker.dart';
 import '../../core/theme/hubsom_colors.dart';
 import '../../models/product.dart';
+import '../../models/seller.dart';
 import '../../widgets/hubsom_image.dart';
+import '../../widgets/shipment_zone_fee_fields.dart';
 
 class SellerProductNewPage extends ConsumerStatefulWidget {
   const SellerProductNewPage({
@@ -20,12 +23,15 @@ class SellerProductNewPage extends ConsumerStatefulWidget {
     this.returnTo,
     this.productId,
     this.addToLiveStreamId,
+    this.auctionLot = false,
   });
   final String? returnTo;
   /// When set, the form edits an existing listing.
   final String? productId;
   /// When set after create, attach the new product to this live show.
   final String? addToLiveStreamId;
+  /// Create a live-auction lot that stays hidden from the public store.
+  final bool auctionLot;
 
   @override
   ConsumerState<SellerProductNewPage> createState() =>
@@ -36,34 +42,49 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
   final _name = TextEditingController();
   final _description = TextEditingController();
   final _price = TextEditingController();
+  final _shipmentFee = TextEditingController();
+  final _outOfRegionFee = TextEditingController();
+  final _zoneCities = <String>{};
+  Seller? _seller;
   final _stock = TextEditingController(text: '10');
   final _formKey = GlobalKey<FormState>();
   final _images = <String>[];
-  ProductDemoVideo? _demoVideo;
   String _category = hubsomCategories.first.slug;
   bool _busy = false;
   bool _picking = false;
-  bool _pickingVideo = false;
   bool _loadingEdit = false;
-  bool _existingHasVideo = false;
-  bool _clearedVideo = false;
+  bool _flashEnabled = false;
+  int _flashDiscountPct = 20;
+  /// Hours until the flash sale ends (from save time).
+  int _flashDurationHours = 24;
+  DateTime? _existingFlashEndsAt;
   String? _error;
+  late bool _auctionLot = widget.auctionLot;
 
   bool get _isEdit =>
       widget.productId != null && widget.productId!.trim().isNotEmpty;
 
   static const _minImages = 3;
   static const _maxImages = 8;
-  static const _maxVideoSeconds = 15;
   static const _maxStoredBytes = 700_000;
 
   @override
   void initState() {
     super.initState();
-    if (_isEdit) {
-      _loadingEdit = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadExisting());
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadSeller();
+      if (_isEdit) _loadExisting();
+    });
+    if (_isEdit) _loadingEdit = true;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_isEdit) return;
+    final kind = GoRouterState.of(context).uri.queryParameters['kind'];
+    if (kind == 'auction') _auctionLot = true;
+    if (kind == 'store') _auctionLot = false;
   }
 
   @override
@@ -71,8 +92,20 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
     _name.dispose();
     _description.dispose();
     _price.dispose();
+    _shipmentFee.dispose();
+    _outOfRegionFee.dispose();
     _stock.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadSeller() async {
+    final user = ref.read(authStateProvider).valueOrNull;
+    if (user == null) return;
+    try {
+      final seller = await LocalCommerceStore.ensureSellerForUser(user);
+      if (!mounted) return;
+      setState(() => _seller = seller);
+    } catch (_) {}
   }
 
   Future<void> _loadExisting() async {
@@ -100,15 +133,43 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
       _price.text = product.priceGhs.toStringAsFixed(
         product.priceGhs == product.priceGhs.roundToDouble() ? 0 : 2,
       );
+      _shipmentFee.text = _feeText(product.shipmentFeeGhs);
+      _outOfRegionFee.text = _feeText(product.outOfRegionShipmentFeeGhs);
+      _zoneCities
+        ..clear()
+        ..addAll(product.shipmentZoneCities.map(GhanaPlaces.displayCity));
       _stock.text = '${product.stock}';
       setState(() {
         _images
           ..clear()
           ..addAll(product!.images);
         _category = product.category;
-        _existingHasVideo = product.hasDemoVideo || product.showsDemoVideo;
-        _clearedVideo = false;
-        _demoVideo = null;
+        final sale = product.flashSale;
+        if (sale != null && sale.isActive) {
+          _flashEnabled = true;
+          _flashDiscountPct = sale.discountPct.clamp(5, 90);
+          _existingFlashEndsAt = DateTime.tryParse(sale.endsAt);
+          final end = _existingFlashEndsAt;
+          if (end != null) {
+            final hours =
+                end.toUtc().difference(DateTime.now().toUtc()).inHours;
+            if (hours <= 6) {
+              _flashDurationHours = 6;
+            } else if (hours <= 12) {
+              _flashDurationHours = 12;
+            } else if (hours <= 24) {
+              _flashDurationHours = 24;
+            } else if (hours <= 72) {
+              _flashDurationHours = 72;
+            } else {
+              _flashDurationHours = 168;
+            }
+          }
+        } else {
+          _flashEnabled = false;
+          _existingFlashEndsAt = null;
+        }
+        _auctionLot = product.auctionOnly;
         _loadingEdit = false;
       });
     } catch (e) {
@@ -118,6 +179,13 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
         _error = '$e';
       });
     }
+  }
+
+  String _feeText(double value) {
+    if (value <= 0) return '';
+    return value == value.roundToDouble()
+        ? value.toStringAsFixed(0)
+        : value.toStringAsFixed(2);
   }
 
   String get _returnTo {
@@ -181,26 +249,6 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
     }
   }
 
-  Future<void> _pickVideo() async {
-    if (_pickingVideo) return;
-    setState(() {
-      _error = null;
-      _pickingVideo = true;
-    });
-    try {
-      final video = await pickProductDemoVideo(maxSeconds: _maxVideoSeconds);
-      if (!mounted) return;
-      setState(() => _demoVideo = video);
-    } catch (e) {
-      final message = '$e'
-          .replaceFirst('Bad state: ', '')
-          .replaceFirst('Exception: ', '');
-      setState(() => _error = message);
-    } finally {
-      if (mounted) setState(() => _pickingVideo = false);
-    }
-  }
-
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
     if (_images.length < _minImages) {
@@ -215,34 +263,43 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
       _error = null;
     });
     try {
-      final body = {
+      final body = <String, dynamic>{
         'name': _name.text.trim(),
         'description': _description.text.trim(),
         'category': _category,
         'priceGhs': double.tryParse(_price.text) ?? 0,
+        'shipmentFeeGhs': double.tryParse(_shipmentFee.text.trim()) ?? 0,
+        'shipmentZoneCities': _zoneCities.toList(),
+        'outOfRegionShipmentFeeGhs':
+            double.tryParse(_outOfRegionFee.text.trim()) ?? 0,
         'stock': int.tryParse(_stock.text) ?? 0,
         'images': List<String>.from(_images),
-        'supports': [
-          'buy-now',
-          'store-listing',
-          'live-selling',
-          'live-auction',
-        ],
+        'supports': _auctionLot
+            ? ['live-auction']
+            : ['buy-now', 'store-listing', 'live-selling'],
+        'auctionOnly': _auctionLot,
       };
+      if (_flashEnabled && !_auctionLot) {
+        final endsAt = DateTime.now()
+            .toUtc()
+            .add(Duration(hours: _flashDurationHours))
+            .toIso8601String();
+        body['flashSale'] = {
+          'endsAt': endsAt,
+          'discountPct': _flashDiscountPct,
+        };
+      } else {
+        body['flashSale'] = null;
+      }
       final Map<String, dynamic> saved;
       if (_isEdit) {
         saved = await ref.read(sellerRepositoryProvider).updateProduct(
               widget.productId!.trim(),
               body,
-              demoVideoBytes: _demoVideo?.bytes,
-              demoVideoMimeType: _demoVideo?.mimeType,
-              clearDemoVideo: _clearedVideo && _demoVideo == null,
             );
       } else {
         saved = await ref.read(sellerRepositoryProvider).createProduct(
               body,
-              demoVideoBytes: _demoVideo?.bytes,
-              demoVideoMimeType: _demoVideo?.mimeType,
             );
       }
       ref.invalidate(productsProvider((category: null, q: null)));
@@ -255,12 +312,31 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
           liveId.isNotEmpty &&
           id.isNotEmpty) {
         try {
-          await ref.read(liveRepositoryProvider).addProducts(liveId, [id]);
-          await ref.read(liveRepositoryProvider).pinProduct(liveId, id);
+          if (_auctionLot) {
+            await ref.read(liveRepositoryProvider).startAuction(
+                  streamId: liveId,
+                  productId: id,
+                );
+          } else {
+            await ref.read(liveRepositoryProvider).addProducts(
+                  liveId,
+                  [id],
+                  quantities: {
+                    id: int.tryParse(_stock.text.trim()) ?? 1,
+                  },
+                );
+            await ref.read(liveRepositoryProvider).pinProduct(liveId, id);
+          }
         } catch (_) {}
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Product added to your live show')),
+          SnackBar(
+            content: Text(
+              _auctionLot
+                  ? 'Auction lot is live — tap it anytime to start selling'
+                  : 'Product added for sale on your live show',
+            ),
+          ),
         );
         context.go('/live/$liveId?host=1');
         return;
@@ -286,19 +362,53 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
   Widget build(BuildContext context) {
     if (_loadingEdit) {
       return Scaffold(
-        appBar: AppBar(title: Text(_isEdit ? 'Edit product' : 'New product')),
+        appBar: AppBar(
+          title: Text(_isEdit
+              ? (_auctionLot ? 'Edit auction lot' : 'Edit product')
+              : (_auctionLot ? 'New auction lot' : 'New product')),
+        ),
         body: const Center(child: CircularProgressIndicator()),
       );
     }
     return Scaffold(
-      appBar: AppBar(title: Text(_isEdit ? 'Edit product' : 'New product')),
+      appBar: AppBar(
+        title: Text(_isEdit
+            ? (_auctionLot ? 'Edit auction lot' : 'Edit product')
+            : (_auctionLot ? 'New auction lot' : 'New product')),
+      ),
       body: Form(
         key: _formKey,
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(
+                  value: false,
+                  label: Text('Store product'),
+                  icon: Icon(Icons.storefront_outlined),
+                ),
+                ButtonSegment(
+                  value: true,
+                  label: Text('Auction lot'),
+                  icon: Icon(Icons.gavel),
+                ),
+              ],
+              selected: {_auctionLot},
+              onSelectionChanged: _isEdit
+                  ? null
+                  : (next) => setState(() => _auctionLot = next.first),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              _auctionLot
+                  ? 'Hidden from your store. During live, tap this lot to start selling.'
+                  : 'Shows in your store and marketplace. During live, tap it to sell at the listed price.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
             if (widget.addToLiveStreamId != null &&
                 widget.addToLiveStreamId!.trim().isNotEmpty) ...[
+              const SizedBox(height: 12),
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
@@ -306,13 +416,15 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
                   color: HubsomColors.mint,
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: const Text(
-                  'This product will be published and pinned on your live show as soon as you save it.',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                child: Text(
+                  _auctionLot
+                      ? 'Saving starts this auction on your live show. Tap the lot later to sell the next unit.'
+                      : 'This product will join your live show at the listed price as soon as you save it.',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
               ),
-              const SizedBox(height: 12),
             ],
+            const SizedBox(height: 12),
             Text(
               'Product photos',
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -389,90 +501,6 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
                   ),
                 ),
               ),
-            const SizedBox(height: 20),
-            Text(
-              'Optional product clip',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w800,
-                    color: HubsomColors.forest,
-                  ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Optional only. This is still Add product (a listing). To post a standalone shop video, use Add video instead.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: _busy
-                    ? null
-                    : () => context.push('/videos/upload'),
-                icon: const Icon(Icons.movie_creation_outlined),
-                label: const Text('Open Add video instead'),
-              ),
-            ),
-            const SizedBox(height: 10),
-            if (_demoVideo != null)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.videocam, color: HubsomColors.forest),
-                title: Text(_demoVideo!.name),
-                subtitle: Text(
-                  '${_demoVideo!.durationSeconds.toStringAsFixed(1)}s · ${(_demoVideo!.bytes.lengthInBytes / 1024).round()} KB',
-                ),
-                trailing: IconButton(
-                  tooltip: 'Remove video',
-                  onPressed: _busy || _pickingVideo
-                      ? null
-                      : () => setState(() {
-                            _demoVideo = null;
-                            _clearedVideo = true;
-                          }),
-                  icon: const Icon(Icons.close),
-                ),
-              )
-            else if (_existingHasVideo && !_clearedVideo)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.videocam, color: HubsomColors.forest),
-                title: const Text('Current demo video'),
-                subtitle: const Text('Kept on this listing'),
-                trailing: IconButton(
-                  tooltip: 'Remove video',
-                  onPressed: _busy || _pickingVideo
-                      ? null
-                      : () => setState(() {
-                            _clearedVideo = true;
-                            _demoVideo = null;
-                          }),
-                  icon: const Icon(Icons.close),
-                ),
-              )
-            else
-              OutlinedButton.icon(
-                onPressed: _busy || _pickingVideo
-                    ? null
-                    : () async {
-                        await _pickVideo();
-                        if (_demoVideo != null) {
-                          setState(() => _clearedVideo = false);
-                        }
-                      },
-                icon: _pickingVideo
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.video_call_outlined),
-                label: Text(
-                  _pickingVideo
-                      ? 'Checking video…'
-                      : 'Add optional clip (max ${_maxVideoSeconds}s)',
-                ),
-              ),
             const SizedBox(height: 16),
             TextFormField(
               controller: _name,
@@ -511,10 +539,26 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
             const SizedBox(height: 8),
             TextFormField(
               controller: _price,
-              decoration: const InputDecoration(labelText: 'Price (GHS)'),
+              decoration: InputDecoration(
+                labelText: _auctionLot
+                    ? 'Asking / starting price (GHS)'
+                    : 'Price (GHS)',
+                helperText: _auctionLot
+                    ? 'Used as the ask. Viewers bid up from a lower start on live.'
+                    : null,
+              ),
               keyboardType: TextInputType.number,
               validator: (v) =>
                   ((double.tryParse(v ?? '') ?? 0) <= 0) ? 'Enter a valid price' : null,
+            ),
+            const SizedBox(height: 8),
+            ShipmentZoneFeeFields(
+              inZoneFee: _shipmentFee,
+              outOfRegionFee: _outOfRegionFee,
+              selectedCities: _zoneCities,
+              seller: _seller,
+              enabled: !_busy,
+              onCitiesChanged: () => setState(() {}),
             ),
             const SizedBox(height: 12),
             Text(
@@ -573,6 +617,99 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
                 ),
               ],
             ),
+            if (!_auctionLot) ...[
+            const SizedBox(height: 20),
+            Text(
+              'Flash sale',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                    color: HubsomColors.forest,
+                  ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Run a limited-time discount. It shows on the homepage Flash sales section while active.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text(
+                'List as flash sale',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                _flashEnabled
+                    ? 'Buyers see −$_flashDiscountPct% until the sale ends'
+                    : 'Off — regular store price only',
+              ),
+              value: _flashEnabled,
+              activeThumbColor: HubsomColors.live,
+              onChanged: _busy
+                  ? null
+                  : (v) => setState(() => _flashEnabled = v),
+            ),
+            if (_flashEnabled) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Discount: $_flashDiscountPct%',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              Slider(
+                value: _flashDiscountPct.toDouble(),
+                min: 5,
+                max: 90,
+                divisions: 17,
+                label: '$_flashDiscountPct%',
+                activeColor: HubsomColors.live,
+                onChanged: _busy
+                    ? null
+                    : (v) => setState(() => _flashDiscountPct = v.round()),
+              ),
+              DropdownButtonFormField<int>(
+                initialValue: _flashDurationHours,
+                decoration: const InputDecoration(
+                  labelText: 'Sale ends in',
+                ),
+                items: const [
+                  DropdownMenuItem(value: 6, child: Text('6 hours')),
+                  DropdownMenuItem(value: 12, child: Text('12 hours')),
+                  DropdownMenuItem(value: 24, child: Text('24 hours')),
+                  DropdownMenuItem(value: 72, child: Text('3 days')),
+                  DropdownMenuItem(value: 168, child: Text('7 days')),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (v) => setState(
+                          () => _flashDurationHours = v ?? _flashDurationHours,
+                        ),
+              ),
+              if (_existingFlashEndsAt != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Previous end: ${_existingFlashEndsAt!.toLocal()}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              Builder(
+                builder: (context) {
+                  final price = double.tryParse(_price.text.trim()) ?? 0;
+                  if (price <= 0) return const SizedBox.shrink();
+                  final sale = price * (1 - _flashDiscountPct / 100);
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      'Flash price ≈ GH₵ ${sale.toStringAsFixed(2)} (was GH₵ ${price.toStringAsFixed(2)})',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: HubsomColors.live,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+            ],
             if (_error != null) ...[
               const SizedBox(height: 12),
               Text(
@@ -582,18 +719,22 @@ class _SellerProductNewPageState extends ConsumerState<SellerProductNewPage> {
             ],
             const SizedBox(height: 16),
             FilledButton(
-              onPressed: _busy || _picking || _pickingVideo ? null : _submit,
+              onPressed: _busy || _picking ? null : _submit,
               child: Text(
                 _busy
                     ? (_isEdit ? 'Saving…' : 'Publishing…')
-                    : (_isEdit ? 'Save changes' : 'Publish product'),
+                    : (_isEdit
+                        ? 'Save changes'
+                        : (_auctionLot
+                            ? 'Publish auction lot'
+                            : 'Publish product')),
               ),
             ),
             if (kIsWeb)
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: Text(
-                'Tip: this screen adds a product listing. Use Add video (Sell tab) for a standalone clip that links to products.',
+                  'Tip: use Add video on the Sell tab to post a shop clip linked to products.',
                   style: TextStyle(color: Colors.black54),
                 ),
               ),

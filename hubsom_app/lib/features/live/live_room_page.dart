@@ -16,10 +16,17 @@ import '../../core/services/live_webrtc_signal_store.dart';
 import '../../core/services/local_store.dart';
 import '../../core/theme/hubsom_colors.dart';
 import '../../core/utils/money.dart';
-import '../../models/cart.dart';
+import '../../models/live_gift.dart';
+import '../../models/live_reaction_kind.dart';
 import '../../models/product.dart';
 import '../../models/stream.dart';
 import '../../widgets/hubsom_image.dart';
+import '../../widgets/live_auction_win_splash.dart';
+import '../../widgets/live_gift_burst.dart';
+import '../../widgets/live_gift_sheet.dart';
+import '../../widgets/live_reaction_burst.dart';
+import '../../widgets/live_reaction_tray.dart';
+import '../../widgets/live_sale_product_card.dart';
 import '../../widgets/live_host_camera.dart';
 import '../../widgets/live_viewer_video.dart';
 
@@ -50,10 +57,25 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
   bool _followBusy = false;
   bool _bidBusy = false;
   bool _extendBusy = false;
+  bool _auctionBusy = false;
   bool _hideAuctionCard = false;
   int _likeCount = 0;
   int _shareCount = 0;
   final _floating = <_FloatRx>[];
+  final _giftFx = <_GiftFx>[];
+  _AuctionWinFx? _winFx;
+  _ReactionBurstFx? _reactBurst;
+  String? _celebratedWinKey;
+  bool _reactTrayOpen = false;
+  String _lastReactionId = LiveReactionCatalog.defaultId;
+  int _reactCombo = 0;
+  String? _comboKindId;
+  DateTime? _comboAt;
+  final _seenReactionIds = <String>{};
+  bool _seededReactions = false;
+  final _seenGiftChatIds = <String>{};
+  final _skipIncomingGiftIds = <String>{};
+  bool _seededGiftChat = false;
   Timer? _poll;
   Timer? _tick;
   late final AnimationController _pulse;
@@ -64,6 +86,12 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
     if (user == null || stream == null) return false;
     return user.sellerId == stream!.sellerId ||
         stream!.hosts.any((h) => h.id == user.id);
+  }
+
+  int _offeredQty(Product product) {
+    final s = stream;
+    if (s == null) return product.stock;
+    return s.offeredQty(product.id, fallback: product.stock);
   }
 
   String get _hostName {
@@ -105,7 +133,9 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
               .finalizeAuctionIfNeeded(widget.streamId)
               .then((s) {
             if (!mounted || s == null) return;
+            final prev = stream?.auction;
             setState(() => stream = s);
+            _maybeCelebrateWin(prev, s.auction);
             _startPoll();
           }),
         );
@@ -194,6 +224,9 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
         pinned = pin;
         _catalog = catalog;
       });
+      _seedGiftChat(messages);
+      _seedReactions();
+      _maybeCelebrateWin(null, s.auction);
 
       if (join) {
         // Non-blocking: web uses a stub so this must never freeze the UI.
@@ -263,6 +296,7 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
       }
       final wasOpen = stream?.auction?.isOpen == true;
       final isOpen = next.auction?.isOpen == true;
+      final prevAuction = stream?.auction;
       setState(() {
         stream = next;
         chat = messages;
@@ -272,31 +306,233 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
             .isFollowingSeller(next.sellerId);
       });
       if (wasOpen != isOpen) _startPoll();
+      _maybeCelebrateWin(prevAuction, next.auction);
+      _playNewGiftChats(messages);
+      _playIncomingReactions();
     } catch (_) {}
   }
 
-  Future<void> _shareShow() async {
+  void _seedGiftChat(List<ChatMessage> messages) {
+    if (_seededGiftChat) return;
+    _seenGiftChatIds.addAll(messages.map((m) => m.id));
+    _seededGiftChat = true;
+  }
+
+  void _playNewGiftChats(List<ChatMessage> messages) {
+    if (!_seededGiftChat) {
+      _seedGiftChat(messages);
+      return;
+    }
+    final me = ref.read(authStateProvider).valueOrNull?.id;
+    for (final m in messages) {
+      if (!_seenGiftChatIds.add(m.id)) continue;
+      final gift = GiftCatalog.parseFromChat(m.text);
+      if (gift == null) continue;
+      if (m.userId == me && _skipIncomingGiftIds.remove(gift.id)) continue;
+      _enqueueGiftFx(gift, m.displayName);
+    }
+  }
+
+  String _lotName(LiveAuction auction) {
+    if (pinned != null && pinned!.id == auction.productId) return pinned!.name;
+    for (final p in bag) {
+      if (p.id == auction.productId) return p.name;
+    }
+    return 'the lot';
+  }
+
+  void _maybeCelebrateWin(LiveAuction? before, LiveAuction? after) {
+    if (after == null) return;
+    // Auto-relist replaces a sold lot with a fresh open clock — celebrate the
+    // lot that just ended.
+    final sold = after.isSold
+        ? after
+        : (before != null &&
+                before.id != after.id &&
+                before.highestBidder != null &&
+                before.askMet)
+            ? before
+            : null;
+    if (sold == null) return;
+    final key = sold.orderId ?? sold.id;
+    if (_celebratedWinKey == key) return;
+    final winner = sold.highestBidder?.trim() ?? '';
+    if (winner.isEmpty) {
+      _celebratedWinKey = key;
+      return;
+    }
+    // Viewer joining an already-sold lot — don't replay the splash.
+    if (before == null) {
+      _celebratedWinKey = key;
+      return;
+    }
+    _celebratedWinKey = key;
+    final me = ref.read(authStateProvider).valueOrNull;
+    final isYou = me != null &&
+        ((sold.highestBidderId != null && me.id == sold.highestBidderId) ||
+            (sold.highestBidderEmail != null &&
+                me.email.toLowerCase() ==
+                    sold.highestBidderEmail!.toLowerCase()));
+    _enqueueWinSplash(
+      winnerName: winner,
+      amountGhs: sold.currentBidGhs,
+      productName: _lotName(sold),
+      isYou: isYou,
+    );
+  }
+
+  void _enqueueWinSplash({
+    required String winnerName,
+    required double amountGhs,
+    required String productName,
+    required bool isYou,
+  }) {
+    _winFx?.controller.dispose();
+    final entry = _AuctionWinFx(
+      winnerName: winnerName,
+      amountGhs: amountGhs,
+      productName: productName,
+      isYou: isYou,
+      controller: AnimationController(
+        vsync: this,
+        duration: LiveAuctionWinSplash.duration,
+      ),
+    );
+    setState(() {
+      _winFx = entry;
+      _hideAuctionCard = false;
+    });
+    entry.controller.forward().whenComplete(() {
+      entry.controller.dispose();
+      if (mounted && _winFx == entry) setState(() => _winFx = null);
+    });
+  }
+
+  void _enqueueGiftFx(LiveGift gift, String senderName) {
+    if (_giftFx.length >= 3) {
+      final oldest = _giftFx.removeAt(0);
+      oldest.controller.dispose();
+    }
+    final entry = _GiftFx(
+      id: 'gfx-${DateTime.now().microsecondsSinceEpoch}',
+      gift: gift,
+      senderName: senderName,
+      controller: AnimationController(vsync: this, duration: gift.fxDuration),
+    );
+    setState(() => _giftFx.add(entry));
+    entry.controller.forward().whenComplete(() {
+      entry.controller.dispose();
+      if (mounted) setState(() => _giftFx.removeWhere((e) => e.id == entry.id));
+    });
+  }
+
+  String get _liveLink {
     final s = stream;
-    if (s == null) return;
-    final uri = Uri.base.replace(
+    if (s == null) return 'https://hubsom.com/';
+    return Uri.base.replace(
       path: '/live/${s.id}',
       query: '',
       fragment: '',
-    );
-    final link = uri.toString();
+    ).toString();
+  }
+
+  Future<void> _shareViaApps() async {
+    final s = stream;
+    if (s == null) return;
     final text =
-        'Watch $_hostName live on Hubsom — ${s.title}\nBargain in real time:\n$link';
+        'Watch $_hostName live on Hubsom — ${s.title}\nBargain in real time:\n$_liveLink';
     try {
       await Share.share(text, subject: s.title);
       if (mounted) setState(() => _shareCount += 1);
     } catch (_) {
-      await Clipboard.setData(ClipboardData(text: link));
+      await Clipboard.setData(ClipboardData(text: _liveLink));
       if (!mounted) return;
       setState(() => _shareCount += 1);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Live link copied — paste to share.')),
       );
     }
+  }
+
+  Future<void> _shareToTimeline() async {
+    final s = stream;
+    if (s == null) return;
+    if (!ensureSignedIn(context, ref, message: 'Sign in to share to your timeline')) {
+      return;
+    }
+    try {
+      await ref.read(catalogRepositoryProvider).shareLiveToTimeline(
+            s.id,
+            stream: s,
+          );
+      ref.read(timelineTabTickProvider.notifier).state++;
+      if (!mounted) return;
+      setState(() => _shareCount += 1);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('Shared to your timeline'),
+          action: SnackBarAction(
+            label: 'View',
+            onPressed: () => context.go('/timeline'),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '$e'.replaceFirst('Bad state: ', '').replaceFirst('Exception: ', ''),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _shareShow() async {
+    if (stream == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.dynamic_feed_outlined),
+              title: const Text('Share to timeline'),
+              subtitle: const Text('Post this live for Hubsom shoppers'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await _shareToTimeline();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.ios_share),
+              title: const Text('Share via apps'),
+              subtitle: const Text('WhatsApp, SMS, and more'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await _shareViaApps();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.link),
+              title: const Text('Copy link'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await Clipboard.setData(ClipboardData(text: _liveLink));
+                if (!mounted) return;
+                setState(() => _shareCount += 1);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Live link copied')),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _toggleFollow() async {
@@ -328,27 +564,96 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
     }
   }
 
-  Future<void> _react() async {
+  void _seedReactions() {
+    if (_seededReactions) return;
+    for (final rx in ref
+        .read(liveRepositoryProvider)
+        .recentReactions(widget.streamId)) {
+      _seenReactionIds.add(rx.id);
+    }
+    _seededReactions = true;
+  }
+
+  void _playIncomingReactions() {
+    if (!_seededReactions) {
+      _seedReactions();
+      return;
+    }
+    final rows =
+        ref.read(liveRepositoryProvider).recentReactions(widget.streamId);
+    for (final rx in rows) {
+      if (!_seenReactionIds.add(rx.id)) continue;
+      _playReactionVisual(LiveReactionCatalog.byEmoji(rx.emoji), incoming: true);
+    }
+  }
+
+  Future<void> _react([LiveReactionKind? picked]) async {
     if (!ensureSignedIn(context, ref, message: 'Sign in to react')) return;
+    final kind = picked ??
+        LiveReactionCatalog.byId(_lastReactionId) ??
+        LiveReactionCatalog.fire;
+    _lastReactionId = kind.id;
+    final now = DateTime.now();
+    if (_comboKindId == kind.id &&
+        _comboAt != null &&
+        now.difference(_comboAt!) < const Duration(milliseconds: 900)) {
+      _reactCombo += 1;
+    } else {
+      _reactCombo = 1;
+      _comboKindId = kind.id;
+    }
+    _comboAt = now;
     final rx = await ref
         .read(liveRepositoryProvider)
-        .sendReaction(widget.streamId, '❤️');
-    final entry = _FloatRx(
-      id: rx.id,
-      emoji: rx.emoji,
-      x: rx.x,
-      controller: AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 1600),
-      ),
-    );
+        .sendReaction(widget.streamId, kind.emoji);
+    _seenReactionIds.add(rx.id);
+    if (!mounted) return;
     setState(() {
-      _floating.add(entry);
       _likeCount += 1;
+      _reactTrayOpen = false;
     });
-    entry.controller.forward().whenComplete(() {
-      entry.controller.dispose();
-      if (mounted) setState(() => _floating.removeWhere((e) => e.id == rx.id));
+    _playReactionVisual(kind, x: rx.x, combo: _reactCombo);
+  }
+
+  void _playReactionVisual(
+    LiveReactionKind kind, {
+    double? x,
+    int combo = 1,
+    bool incoming = false,
+  }) {
+    final count = incoming ? max(1, kind.floatCount - 2) : kind.floatCount;
+    final rnd = Random(DateTime.now().microsecondsSinceEpoch);
+    for (var i = 0; i < count; i++) {
+      final dx = (x ?? 0.62) + (rnd.nextDouble() - 0.5) * 0.22;
+      final entry = _FloatRx(
+        id: 'rxf-${DateTime.now().microsecondsSinceEpoch}-$i',
+        emoji: kind.emoji,
+        x: dx.clamp(0.08, 0.9),
+        color: kind.color,
+        controller: AnimationController(
+          vsync: this,
+          duration: Duration(milliseconds: 1400 + i * 80),
+        ),
+      );
+      setState(() => _floating.add(entry));
+      entry.controller.forward().whenComplete(() {
+        entry.controller.dispose();
+        if (mounted) {
+          setState(() => _floating.removeWhere((e) => e.id == entry.id));
+        }
+      });
+    }
+    if (kind.fx == ReactionFx.float && combo < 3) return;
+    _reactBurst?.controller.dispose();
+    final burst = _ReactionBurstFx(
+      kind: kind,
+      combo: combo,
+      controller: AnimationController(vsync: this, duration: kind.duration),
+    );
+    setState(() => _reactBurst = burst);
+    burst.controller.forward().whenComplete(() {
+      burst.controller.dispose();
+      if (mounted && _reactBurst == burst) setState(() => _reactBurst = null);
     });
   }
 
@@ -356,17 +661,16 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
     if (!ensureSignedIn(context, ref, message: 'Sign in to send a gift')) {
       return;
     }
-    try {
-      await ref.read(liveRepositoryProvider).sendChat(
-            widget.streamId,
-            'sent a 🎁 gift',
-          );
-      await _react();
-      await _refreshQuiet();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
-    }
+    final gift = await LiveGiftSheet.show(
+      context,
+      streamId: widget.streamId,
+      hostMode: _isHost,
+    );
+    if (gift == null || !mounted) return;
+    final me = ref.read(authStateProvider).valueOrNull;
+    _skipIncomingGiftIds.add(gift.id);
+    _enqueueGiftFx(gift, me?.name ?? 'You');
+    await _refreshQuiet();
   }
 
   Future<void> _endLive() async {
@@ -420,11 +724,82 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
     });
   }
 
+  Future<int?> _pickLiveQty(Product product) async {
+    if (product.stock < 1) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${product.name} is out of stock')),
+      );
+      return null;
+    }
+    var qty = 1;
+    return showDialog<int>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setLocal) {
+            return AlertDialog(
+              title: const Text('Quantity for this live'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${product.name} · ${product.stock} in stock',
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      IconButton(
+                        onPressed: qty <= 1
+                            ? null
+                            : () => setLocal(() => qty -= 1),
+                        icon: const Icon(Icons.remove_circle_outline),
+                      ),
+                      Text(
+                        '$qty',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          fontSize: 22,
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: qty >= product.stock
+                            ? null
+                            : () => setLocal(() => qty += 1),
+                        icon: const Icon(Icons.add_circle_outline),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, qty),
+                  child: const Text('Add to live'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   Future<void> _addProductToLive(Product product) async {
     try {
+      final qty = await _pickLiveQty(product);
+      if (qty == null || !mounted) return;
       final updated = await ref
           .read(liveRepositoryProvider)
-          .addProducts(widget.streamId, [product.id]);
+          .addProducts(
+            widget.streamId,
+            [product.id],
+            quantities: {product.id: qty},
+          );
       // Also pin the newly added product so viewers see it right away.
       final pinnedStream = await ref
           .read(liveRepositoryProvider)
@@ -441,7 +816,7 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
         }
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Added & pinned ${product.name}')),
+        SnackBar(content: Text('${product.name} is now for sale on this live')),
       );
     } catch (e) {
       if (!mounted) return;
@@ -452,6 +827,81 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
           ),
         ),
       );
+    }
+  }
+
+  bool _isCurrentAuctionLot(Product product) {
+    final a = stream?.auction;
+    if (a == null || a.productId != product.id) return false;
+    return a.isOpen || a.awaitingExtend;
+  }
+
+  Future<void> _auctionProductOnLive(Product product) async {
+    if (_auctionBusy) return;
+    if (_isCurrentAuctionLot(product)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('This item is already on auction')),
+      );
+      return;
+    }
+    final current = stream?.auction;
+    if (current != null &&
+        current.isOpen &&
+        current.productId != product.id) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Start a new auction?'),
+          content: Text(
+            'Close the current lot and auction ${product.name} now? '
+            'The live show stays on.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Auction now'),
+            ),
+          ],
+        ),
+      );
+      if (go != true || !mounted) return;
+    }
+
+    setState(() => _auctionBusy = true);
+    try {
+      final updated = await ref.read(liveRepositoryProvider).startAuction(
+            streamId: widget.streamId,
+            productId: product.id,
+          );
+      if (!mounted) return;
+      setState(() {
+        stream = updated;
+        pinned = product;
+        _hideAuctionCard = false;
+        _shopOpen = false;
+        if (!bag.any((p) => p.id == product.id)) {
+          bag = [...bag, product];
+        }
+      });
+      _startPoll();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${product.name} is now on auction')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '$e'.replaceFirst('Bad state: ', '').replaceFirst('Exception: ', ''),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _auctionBusy = false);
     }
   }
 
@@ -499,21 +949,42 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
     if (!ensureSignedIn(context, ref, message: 'Sign in to buy from live')) {
       return;
     }
-    ref.read(cartProvider.notifier).add(
-          CartItem(
-            productId: product.id,
-            quantity: 1,
+    if (_offeredQty(product) <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${product.name} is sold out on this live')),
+      );
+      return;
+    }
+    try {
+      final updated = await ref
+          .read(liveRepositoryProvider)
+          .reserveLiveUnit(widget.streamId, product.id);
+      await ref.read(cartProvider.notifier).addProduct(
+            product,
             source: 'live',
-            streamId: stream!.id,
-            name: product.name,
-            priceGhs: product.effectivePrice,
-            image: product.images.isNotEmpty ? product.images.first : null,
-            category: product.category,
+            streamId: stream?.id,
+          );
+      if (!mounted) return;
+      setState(() => stream = updated);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('${product.name} added to cart'),
+          action: SnackBarAction(
+            label: 'View cart',
+            onPressed: () => context.push('/cart'),
           ),
-        );
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Added to bag from live')),
-    );
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '$e'.replaceFirst('Bad state: ', '').replaceFirst('Exception: ', ''),
+          ),
+        ),
+      );
+    }
   }
 
   Future<void> _bidQuick() async {
@@ -635,6 +1106,11 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
     for (final f in _floating) {
       f.controller.dispose();
     }
+    for (final g in _giftFx) {
+      g.controller.dispose();
+    }
+    _winFx?.controller.dispose();
+    _reactBurst?.controller.dispose();
     _agora?.leave();
     super.dispose();
   }
@@ -694,27 +1170,75 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                 animation: f.controller,
                 builder: (_, __) {
                   final t = f.controller.value;
+                  final width = MediaQuery.sizeOf(context).width;
                   return Positioned(
-                    right: 18 + (MediaQuery.sizeOf(context).width * 0.02),
+                    left: width * f.x.clamp(0.08, 0.82),
                     bottom: 110 + (260 * t),
                     child: Opacity(
                       opacity: (1 - t).clamp(0, 1),
                       child: Transform.scale(
                         scale: 0.85 + (0.35 * (1 - t)),
-                        child: Icon(
-                          Icons.favorite,
-                          color: Colors.pinkAccent.withValues(alpha: 0.95),
-                          size: 34,
-                          shadows: const [
-                            Shadow(blurRadius: 8, color: Colors.black45),
-                          ],
-                        ),
+                        child: f.emoji == '❤️' || f.emoji == '♥'
+                            ? Icon(
+                                Icons.favorite,
+                                color: Colors.pinkAccent.withValues(alpha: 0.95),
+                                size: 34,
+                                shadows: const [
+                                  Shadow(blurRadius: 8, color: Colors.black45),
+                                ],
+                              )
+                            : Text(
+                                f.emoji,
+                                style: TextStyle(
+                                  fontSize: 34,
+                                  shadows: [
+                                    Shadow(
+                                      blurRadius: 12,
+                                      color: f.color ?? Colors.black45,
+                                    ),
+                                    const Shadow(
+                                      blurRadius: 8,
+                                      color: Colors.black45,
+                                    ),
+                                  ],
+                                ),
+                              ),
                       ),
                     ),
                   );
                 },
               );
             }),
+            ..._giftFx.map((g) {
+              return AnimatedBuilder(
+                animation: g.controller,
+                builder: (_, __) => LiveGiftBurst(
+                  gift: g.gift,
+                  senderName: g.senderName,
+                  progress: g.controller.value,
+                ),
+              );
+            }),
+            if (_reactBurst != null)
+              AnimatedBuilder(
+                animation: _reactBurst!.controller,
+                builder: (_, __) => LiveReactionBurst(
+                  kind: _reactBurst!.kind,
+                  combo: _reactBurst!.combo,
+                  progress: _reactBurst!.controller.value,
+                ),
+              ),
+            if (_winFx != null)
+              AnimatedBuilder(
+                animation: _winFx!.controller,
+                builder: (_, __) => LiveAuctionWinSplash(
+                  winnerName: _winFx!.winnerName,
+                  amountGhs: _winFx!.amountGhs,
+                  productName: _winFx!.productName,
+                  isYou: _winFx!.isYou,
+                  progress: _winFx!.controller.value,
+                ),
+              ),
             // TikTok-style top chrome: host + Follow | viewers + close
             Positioned(
               left: 10,
@@ -776,6 +1300,7 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                       ),
                       const SizedBox(width: 6),
                       _GlassPill(
+                        onTap: _openShop,
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -854,7 +1379,8 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                     children: chat.take(24).map((m) {
                       final isBid =
                           m.text.contains('Bid ') && m.text.contains('GHS');
-                      final isGift = m.text.contains('🎁');
+                      final isGift = m.text.contains('sent a ') &&
+                          m.text.contains(' pts)');
                       final isFollow =
                           m.text.toLowerCase().contains('following');
                       return Padding(
@@ -907,6 +1433,16 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                   ),
                 ),
               ),
+            if (!_shopOpen && _reactTrayOpen)
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 86,
+                child: LiveReactionTray(
+                  selectedId: _lastReactionId,
+                  onPick: (kind) => unawaited(_react(kind)),
+                ),
+              ),
             if (!_shopOpen)
               Positioned(
                 left: 0,
@@ -920,15 +1456,27 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                   extendBusy: _extendBusy,
                   hideAuctionCard: _hideAuctionCard,
                   bagCount: bag.length,
+                  cartCount: ref.watch(cartCountProvider),
                   shareCount: _shareCount,
                   chatCtrl: _chatCtrl,
                   onQuickBid: _bidQuick,
                   onCustomBid: _bidCustom,
                   onExtend: _extendAuction,
+                  offeredQty: pinned == null ? 0 : _offeredQty(pinned!),
                   onBuyPinned: pinned == null ? null : () => _buy(pinned!),
+                  onOpenPinned: pinned == null
+                      ? null
+                      : () => context.push('/products/${pinned!.id}'),
                   onSendChat: _sendChat,
                   onOpenShop: _openShop,
-                  onReact: _react,
+                  onOpenCart: () => context.push('/cart'),
+                  onReact: () => unawaited(_react()),
+                  onOpenReactions: () =>
+                      setState(() => _reactTrayOpen = !_reactTrayOpen),
+                  lastReactionEmoji:
+                      (LiveReactionCatalog.byId(_lastReactionId) ??
+                              LiveReactionCatalog.fire)
+                          .emoji,
                   onGift: _sendGift,
                   onShare: _shareShow,
                   onDismissAuction: () =>
@@ -971,7 +1519,7 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                           ),
                           subtitle: _isHost
                               ? const Text(
-                                  'Products only — use Add video on the live bar for clips',
+                                  'Tap a store product to sell it. Tap an auction lot to start bidding. Lots stay hidden from your store.',
                                 )
                               : null,
                           trailing: IconButton(
@@ -982,20 +1530,40 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                         if (_isHost)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                            child: SizedBox(
-                              width: double.infinity,
-                              child: FilledButton.icon(
-                                onPressed: () {
-                                  final returnTo = Uri.encodeComponent(
-                                    '/live/${widget.streamId}?host=1',
-                                  );
-                                  context.push(
-                                    '/seller/products/new?returnTo=$returnTo&addToLive=${widget.streamId}',
-                                  );
-                                },
-                                icon: const Icon(Icons.add_box_outlined),
-                                label: const Text('Create product for this live'),
-                              ),
+                            child: Column(
+                              children: [
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: FilledButton.icon(
+                                    onPressed: () {
+                                      final returnTo = Uri.encodeComponent(
+                                        '/live/${widget.streamId}?host=1',
+                                      );
+                                      context.push(
+                                        '/seller/products/new?returnTo=$returnTo&addToLive=${widget.streamId}&kind=store',
+                                      );
+                                    },
+                                    icon: const Icon(Icons.add_box_outlined),
+                                    label: const Text('Create store product'),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    onPressed: () {
+                                      final returnTo = Uri.encodeComponent(
+                                        '/live/${widget.streamId}?host=1',
+                                      );
+                                      context.push(
+                                        '/seller/products/new?returnTo=$returnTo&addToLive=${widget.streamId}&kind=auction',
+                                      );
+                                    },
+                                    icon: const Icon(Icons.gavel),
+                                    label: const Text('Create auction lot'),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         Expanded(
@@ -1011,7 +1579,19 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                                   ),
                                 ),
                               ...bag.map((p) {
+                                final selling = pinned?.id == p.id &&
+                                    !p.isAuctionLot;
+                                final onAuction = _isCurrentAuctionLot(p);
                                 return ListTile(
+                                  onTap: _isHost
+                                      ? (p.isAuctionLot
+                                          ? () => _auctionProductOnLive(p)
+                                          : () => _pin(p))
+                                      : (p.isAuctionLot
+                                          ? null
+                                          : () =>
+                                              context.push('/products/${p.id}')),
+                                  isThreeLine: true,
                                   leading: ClipRRect(
                                     borderRadius: BorderRadius.circular(8),
                                     child: SizedBox(
@@ -1029,25 +1609,41 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                                   ),
                                   title: Text(p.name),
                                   subtitle: Text(
-                                    '${formatGhs(p.effectivePrice)} · ${p.stock} for sale',
+                                    p.isAuctionLot
+                                        ? '${formatGhs(p.effectivePrice)} · ${_offeredQty(p)} auction lot · hidden from store'
+                                        : '${formatGhs(p.effectivePrice)} · ${_offeredQty(p)} for sale',
                                   ),
                                   trailing: _isHost
-                                      ? TextButton(
-                                          onPressed: () => _pin(p),
-                                          child: Text(
-                                            pinned?.id == p.id
-                                                ? 'Pinned'
-                                                : 'Pin',
+                                      ? Text(
+                                          p.isAuctionLot
+                                              ? (onAuction
+                                                  ? 'On auction'
+                                                  : 'Tap to sell')
+                                              : (selling
+                                                  ? 'Selling'
+                                                  : 'Tap to sell'),
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 12,
                                           ),
                                         )
-                                      : FilledButton(
-                                          onPressed: p.stock <= 0
-                                              ? null
-                                              : () => _buy(p),
-                                          child: Text(
-                                            p.stock <= 0 ? 'Sold out' : 'Buy',
-                                          ),
-                                        ),
+                                      : (p.isAuctionLot
+                                          ? const Text(
+                                              'Bid live',
+                                              style: TextStyle(
+                                                fontWeight: FontWeight.w800,
+                                              ),
+                                            )
+                                          : FilledButton(
+                                              onPressed: _offeredQty(p) <= 0
+                                                  ? null
+                                                  : () => _buy(p),
+                                              child: Text(
+                                                _offeredQty(p) <= 0
+                                                    ? 'Sold out'
+                                                    : 'Buy',
+                                              ),
+                                            )),
                                 );
                               }),
                               if (_isHost) ...[
@@ -1055,7 +1651,7 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                                 const Padding(
                                   padding: EdgeInsets.fromLTRB(16, 4, 16, 4),
                                   child: Text(
-                                    'Your catalog',
+                                    'Your catalog — tap a product to start selling',
                                     style:
                                         TextStyle(fontWeight: FontWeight.w700),
                                   ),
@@ -1085,14 +1681,30 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                                                 '/live/${widget.streamId}?host=1',
                                               );
                                               context.push(
-                                                '/seller/products/new?returnTo=$returnTo&addToLive=${widget.streamId}',
+                                                '/seller/products/new?returnTo=$returnTo&addToLive=${widget.streamId}&kind=store',
                                               );
                                             },
                                             icon: const Icon(
                                               Icons.add_box_outlined,
                                             ),
                                             label: const Text(
-                                              'Create product now',
+                                              'Create store product',
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          OutlinedButton.icon(
+                                            onPressed: () {
+                                              final returnTo =
+                                                  Uri.encodeComponent(
+                                                '/live/${widget.streamId}?host=1',
+                                              );
+                                              context.push(
+                                                '/seller/products/new?returnTo=$returnTo&addToLive=${widget.streamId}&kind=auction',
+                                              );
+                                            },
+                                            icon: const Icon(Icons.gavel),
+                                            label: const Text(
+                                              'Create auction lot',
                                             ),
                                           ),
                                         ],
@@ -1106,6 +1718,10 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                                       )
                                       .map(
                                         (p) => ListTile(
+                                          onTap: p.isAuctionLot
+                                              ? () => _auctionProductOnLive(p)
+                                              : () => _addProductToLive(p),
+                                          isThreeLine: true,
                                           leading: ClipRRect(
                                             borderRadius:
                                                 BorderRadius.circular(8),
@@ -1124,12 +1740,18 @@ class _LiveRoomPageState extends ConsumerState<LiveRoomPage>
                                           ),
                                           title: Text(p.name),
                                           subtitle: Text(
-                                            '${formatGhs(p.effectivePrice)} · ${p.stock} for sale',
+                                            p.isAuctionLot
+                                                ? '${formatGhs(p.effectivePrice)} · ${p.stock} auction lot · hidden from store'
+                                                : '${formatGhs(p.effectivePrice)} · ${p.stock} for sale',
                                           ),
-                                          trailing: FilledButton(
-                                            onPressed: () =>
-                                                _addProductToLive(p),
-                                            child: const Text('Add'),
+                                          trailing: Text(
+                                            p.isAuctionLot
+                                                ? 'Tap to sell'
+                                                : 'Tap to sell',
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w800,
+                                              fontSize: 12,
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -1197,15 +1819,21 @@ class _LiveBottomDock extends StatelessWidget {
     required this.extendBusy,
     required this.hideAuctionCard,
     required this.bagCount,
+    required this.cartCount,
     required this.shareCount,
     required this.chatCtrl,
     required this.onQuickBid,
     required this.onCustomBid,
     required this.onExtend,
+    required this.offeredQty,
     required this.onBuyPinned,
+    required this.onOpenPinned,
     required this.onSendChat,
     required this.onOpenShop,
+    required this.onOpenCart,
     required this.onReact,
+    required this.onOpenReactions,
+    required this.lastReactionEmoji,
     required this.onGift,
     required this.onShare,
     required this.onDismissAuction,
@@ -1219,15 +1847,21 @@ class _LiveBottomDock extends StatelessWidget {
   final bool extendBusy;
   final bool hideAuctionCard;
   final int bagCount;
+  final int cartCount;
   final int shareCount;
   final TextEditingController chatCtrl;
   final VoidCallback onQuickBid;
   final VoidCallback onCustomBid;
   final VoidCallback onExtend;
+  final int offeredQty;
   final VoidCallback? onBuyPinned;
+  final VoidCallback? onOpenPinned;
   final VoidCallback onSendChat;
   final VoidCallback onOpenShop;
+  final VoidCallback onOpenCart;
   final VoidCallback onReact;
+  final VoidCallback onOpenReactions;
+  final String lastReactionEmoji;
   final VoidCallback onGift;
   final VoidCallback onShare;
   final VoidCallback onDismissAuction;
@@ -1240,7 +1874,9 @@ class _LiveBottomDock extends StatelessWidget {
     final secsLeft = left.inSeconds.clamp(0, 30);
     final open = a?.isOpen == true;
     final awaiting = a?.awaitingExtend == true;
-    final showCard = !hideAuctionCard && (a != null || pinned != null);
+    final activeAuction = a != null && (open || awaiting);
+    final showCard =
+        !hideAuctionCard && (activeAuction || pinned != null);
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -1261,7 +1897,7 @@ class _LiveBottomDock extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (hideAuctionCard && (a != null || pinned != null))
+              if (hideAuctionCard && (activeAuction || pinned != null))
                 Align(
                   alignment: Alignment.centerRight,
                   child: TextButton.icon(
@@ -1274,10 +1910,11 @@ class _LiveBottomDock extends StatelessWidget {
                     label: const Text('Show deal'),
                   ),
                 ),
-              if (showCard && a != null)
+              if (showCard && activeAuction && a != null)
                 _SleekAuctionCard(
                   auction: a,
                   pinned: pinned,
+                  offeredQty: offeredQty,
                   isHost: isHost,
                   secsLeft: secsLeft,
                   open: open,
@@ -1289,11 +1926,13 @@ class _LiveBottomDock extends StatelessWidget {
                   onExtend: onExtend,
                   onDismiss: onDismissAuction,
                 )
-              else if (showCard && pinned != null)
-                _SleekBuyCard(
+              else if (showCard && pinned != null && onOpenPinned != null)
+                LiveSaleProductCard(
                   product: pinned!,
+                  offeredQty: offeredQty,
                   isHost: isHost,
                   onBuy: onBuyPinned,
+                  onOpenProduct: onOpenPinned!,
                   onDismiss: onDismissAuction,
                 ),
               if (isHost && a != null && (open || awaiting)) ...[
@@ -1319,7 +1958,30 @@ class _LiveBottomDock extends StatelessWidget {
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: const Icon(
-                          Icons.shopping_bag,
+                          Icons.storefront,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  InkWell(
+                    onTap: onOpenCart,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Badge(
+                      isLabelVisible: cartCount > 0,
+                      label: Text('$cartCount'),
+                      child: Container(
+                        width: 44,
+                        height: 44,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: const Icon(
+                          Icons.shopping_cart_outlined,
                           color: Colors.white,
                         ),
                       ),
@@ -1348,10 +2010,16 @@ class _LiveBottomDock extends StatelessWidget {
                       ),
                     ),
                   ),
-                  IconButton(
-                    tooltip: 'Like',
-                    onPressed: onReact,
-                    icon: const Icon(Icons.favorite, color: Colors.pinkAccent),
+                  GestureDetector(
+                    onLongPress: onOpenReactions,
+                    child: IconButton(
+                      tooltip: 'React · hold for more',
+                      onPressed: onReact,
+                      icon: Text(
+                        lastReactionEmoji,
+                        style: const TextStyle(fontSize: 22),
+                      ),
+                    ),
                   ),
                   IconButton(
                     tooltip: 'Gift',
@@ -1394,6 +2062,7 @@ class _SleekAuctionCard extends StatelessWidget {
   const _SleekAuctionCard({
     required this.auction,
     required this.pinned,
+    required this.offeredQty,
     required this.isHost,
     required this.secsLeft,
     required this.open,
@@ -1408,6 +2077,7 @@ class _SleekAuctionCard extends StatelessWidget {
 
   final LiveAuction auction;
   final Product? pinned;
+  final int offeredQty;
   final bool isHost;
   final int secsLeft;
   final bool open;
@@ -1516,7 +2186,7 @@ class _SleekAuctionCard extends StatelessWidget {
           Text(
             pinned == null
                 ? 'Huber delivery across Ghana · Buyer protected'
-                : '${pinned!.stock} for sale · Huber shipping · Buyer protected',
+                : '$offeredQty for sale · Huber shipping · Buyer protected',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 11, color: Color(0xFF777777)),
@@ -1621,91 +2291,6 @@ class _SleekAuctionCard extends StatelessWidget {
                 color: Color(0xFF333333),
               ),
             ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SleekBuyCard extends StatelessWidget {
-  const _SleekBuyCard({
-    required this.product,
-    required this.isHost,
-    required this.onBuy,
-    required this.onDismiss,
-  });
-
-  final Product product;
-  final bool isHost;
-  final VoidCallback? onBuy;
-  final VoidCallback onDismiss;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 10, 8, 12),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Row(
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: SizedBox(
-              width: 52,
-              height: 52,
-              child: product.images.isNotEmpty
-                  ? HubsomImage(
-                      url: product.images.first,
-                      width: 52,
-                      height: 52,
-                      fit: BoxFit.cover,
-                    )
-                  : Container(
-                      color: HubsomColors.mist,
-                      child: const Icon(Icons.shopping_bag),
-                    ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  product.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w800),
-                ),
-                Text(
-                  formatGhs(product.effectivePrice),
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w900,
-                    fontSize: 18,
-                  ),
-                ),
-                Text(
-                  '${product.stock} for sale · Huber shipping',
-                  style: const TextStyle(fontSize: 11, color: Colors.black54),
-                ),
-              ],
-            ),
-          ),
-          if (!isHost && onBuy != null)
-            FilledButton(
-              onPressed: product.stock <= 0 ? null : onBuy,
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFFE91E63),
-              ),
-              child: Text(product.stock <= 0 ? 'Sold out' : 'Buy'),
-            ),
-          IconButton(
-            onPressed: onDismiss,
-            icon: const Icon(Icons.close, size: 18),
-          ),
         ],
       ),
     );
@@ -2009,9 +2594,50 @@ class _FloatRx {
     required this.emoji,
     required this.x,
     required this.controller,
+    this.color,
   });
   final String id;
   final String emoji;
   final double x;
+  final Color? color;
+  final AnimationController controller;
+}
+
+class _ReactionBurstFx {
+  _ReactionBurstFx({
+    required this.kind,
+    required this.combo,
+    required this.controller,
+  });
+  final LiveReactionKind kind;
+  final int combo;
+  final AnimationController controller;
+}
+
+class _GiftFx {
+  _GiftFx({
+    required this.id,
+    required this.gift,
+    required this.senderName,
+    required this.controller,
+  });
+  final String id;
+  final LiveGift gift;
+  final String senderName;
+  final AnimationController controller;
+}
+
+class _AuctionWinFx {
+  _AuctionWinFx({
+    required this.winnerName,
+    required this.amountGhs,
+    required this.productName,
+    required this.isYou,
+    required this.controller,
+  });
+  final String winnerName;
+  final double amountGhs;
+  final String productName;
+  final bool isYou;
   final AnimationController controller;
 }

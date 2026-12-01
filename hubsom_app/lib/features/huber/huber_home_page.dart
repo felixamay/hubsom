@@ -53,8 +53,25 @@ class _HuberHomePageState extends ConsumerState<HuberHomePage> {
       _error = null;
     });
     try {
-      final updated =
-          await ref.read(huberRepositoryProvider).setOnline(profile, next);
+      double? lat;
+      double? lng;
+      if (next) {
+        try {
+          final pin = await ref.read(locationServiceProvider).current();
+          lat = pin.latitude;
+          lng = pin.longitude;
+        } catch (e) {
+          if (mounted) {
+            setState(() => _error = '$e');
+          }
+        }
+      }
+      final updated = await ref.read(huberRepositoryProvider).setOnline(
+            profile,
+            next,
+            latitude: lat,
+            longitude: lng,
+          );
       if (!mounted) return;
       setState(() => _profile = updated);
       if (next) context.go('/huber/hub');
@@ -88,7 +105,7 @@ class _HuberHomePageState extends ConsumerState<HuberHomePage> {
           const SizedBox(height: 4),
           Text(
             profile == null
-                ? 'Sign in as a Huber driver to receive Hubsom offers.'
+                ? 'Sign in as a Hail Rider to receive Hubsom offers.'
                 : online
                     ? 'Online · Hubsom dispatch live'
                     : 'Offline',
@@ -185,7 +202,15 @@ class _HuberHomePageState extends ConsumerState<HuberHomePage> {
               (o) => ListTile(
                 contentPadding: EdgeInsets.zero,
                 title: Text(o.recipientName.isEmpty ? o.sellerName : o.recipientName),
-                subtitle: Text('${o.dropoffCity} · ${formatGhs(o.offeredFeeGhs ?? 0)}'),
+                subtitle: Text(
+                  [
+                    if (o.pickupDistanceLabel.isNotEmpty) o.pickupDistanceLabel,
+                    if (o.dropoffLine1.isNotEmpty) o.dropoffLine1,
+                    o.dropoffCity,
+                    if (o.recipientPhone.isNotEmpty) o.recipientPhone,
+                    formatGhs(o.offeredFeeGhs ?? 0),
+                  ].join(' · '),
+                ),
                 onTap: () => context.go('/huber/hub'),
               ),
             ),

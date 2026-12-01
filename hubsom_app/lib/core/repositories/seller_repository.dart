@@ -7,6 +7,7 @@ import '../../models/user.dart';
 import '../services/api_client.dart';
 import '../services/api_response.dart';
 import '../services/cloud_store.dart';
+import '../services/ghana_places.dart';
 import '../services/local_commerce_store.dart';
 import '../services/local_store.dart';
 import '../services/product_demo_video_store.dart';
@@ -66,12 +67,23 @@ class SellerRepository {
     final user = _user;
     if (user == null) throw AuthException('Sign in required');
     final current = await LocalCommerceStore.ensureSellerForUser(user);
+    final city = body['city'] as String? ?? current.city;
+    final region = body['region'] as String? ?? current.region;
+    final address = body['address'] as String? ?? current.address;
+    final pin = GhanaPlaces.resolve(
+      address: address,
+      city: city,
+      region: region,
+      latitude: (body['latitude'] as num?)?.toDouble(),
+      longitude: (body['longitude'] as num?)?.toDouble(),
+    );
     final updated = Seller(
       id: current.id,
       slug: current.slug,
       name: body['name'] as String? ?? current.name,
-      city: body['city'] as String? ?? current.city,
-      region: body['region'] as String? ?? current.region,
+      city: city,
+      region: region,
+      address: address,
       bio: body['bio'] as String? ?? current.bio,
       avatar: body['avatar'] as String? ?? current.avatar,
       cover: body['cover'] as String? ?? current.cover,
@@ -81,6 +93,8 @@ class SellerRepository {
       categories: (body['categories'] as List?)?.cast<String>() ??
           current.categories,
       ownerUserId: current.ownerUserId,
+      latitude: pin.latitude,
+      longitude: pin.longitude,
     );
     final saved = await LocalCommerceStore.upsertSeller(updated);
     try {
@@ -139,6 +153,23 @@ class SellerRepository {
       throw AuthException('Enter how many you are selling (at least 1)');
     }
 
+    final flashSale = _parseFlashSale(body);
+    if (body['flashSale'] != null && flashSale == null) {
+      throw AuthException(
+        'Flash sale needs 5–90% off and an end time in the future',
+      );
+    }
+    final priceGhs = (body['priceGhs'] as num?)?.toDouble() ?? 0;
+    final shipmentFeeGhs = (body['shipmentFeeGhs'] as num?)?.toDouble() ?? 0;
+    if (shipmentFeeGhs < 0) {
+      throw AuthException('Shipment fee cannot be negative');
+    }
+    final outOfRegionFee = _parseOutOfRegionFee(body);
+    if (outOfRegionFee < 0) {
+      throw AuthException('Out of region shipment fee cannot be negative');
+    }
+    final zoneCities = _parseZoneCities(body);
+
     // Always write the local catalog first so Go live can see the product even
     // when Firebase Hosting has no /api/products backend.
     Product product;
@@ -148,12 +179,17 @@ class SellerRepository {
         name: body['name'] as String? ?? 'Untitled',
         description: body['description'] as String? ?? '',
         category: body['category'] as String? ?? 'miscellaneous',
-        priceGhs: (body['priceGhs'] as num?)?.toDouble() ?? 0,
+        priceGhs: priceGhs,
+        shipmentFeeGhs: shipmentFeeGhs,
+        shipmentZoneCities: zoneCities,
+        outOfRegionShipmentFeeGhs: outOfRegionFee,
+        compareAtGhs: flashSale != null ? priceGhs : null,
         stock: stock,
         images: images,
-        supports: (body['supports'] as List?)?.cast<String>() ??
-            const ['buy-now', 'store-listing', 'live-selling', 'live-auction'],
+        supports: (body['supports'] as List?)?.cast<String>(),
         hasDemoVideo: hasDemoVideo,
+        flashSale: flashSale,
+        auctionOnly: body['auctionOnly'] == true,
       );
     } catch (e) {
       final message = '$e';
@@ -192,10 +228,14 @@ class SellerRepository {
       followingSellerIds: user.followingSellerIds,
       savedProductIds: user.savedProductIds,
       likedProductIds: user.likedProductIds,
+      likedVideoIds: user.likedVideoIds,
+      savedVideoIds: user.savedVideoIds,
       addresses: user.addresses,
-        emailVerified: user.emailVerified,
-        walletBalanceGhs: user.walletBalanceGhs,
-      );
+      emailVerified: user.emailVerified,
+      walletBalanceGhs: user.walletBalanceGhs,
+      giftPoints: user.giftPoints,
+      giftEarningsGhs: user.giftEarningsGhs,
+    );
       await LocalStore.setUserJson(jsonEncode(patched.toJson()));
     }
 
@@ -267,17 +307,57 @@ class SellerRepository {
         .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
         .replaceAll(RegExp(r'^-|-$'), '');
 
+    var clearFlash = false;
+    FlashSale? nextFlash = existing.flashSale;
+    if (body.containsKey('flashSale')) {
+      if (body['flashSale'] == null) {
+        clearFlash = true;
+        nextFlash = null;
+      } else {
+        nextFlash = _parseFlashSale(body);
+        if (nextFlash == null) {
+          throw AuthException('Enter a valid flash sale discount and end time');
+        }
+      }
+    }
+    final nextPrice =
+        (body['priceGhs'] as num?)?.toDouble() ?? existing.priceGhs;
+    final nextShipmentFee = body.containsKey('shipmentFeeGhs')
+        ? (body['shipmentFeeGhs'] as num?)?.toDouble() ?? 0
+        : existing.shipmentFeeGhs;
+    if (nextShipmentFee < 0) {
+      throw AuthException('Shipment fee cannot be negative');
+    }
+    final nextOutOfRegion = body.containsKey('outOfRegionShipmentFeeGhs')
+        ? _parseOutOfRegionFee(body)
+        : existing.outOfRegionShipmentFeeGhs;
+    if (nextOutOfRegion < 0) {
+      throw AuthException('Out of region shipment fee cannot be negative');
+    }
+    final nextZoneCities = body.containsKey('shipmentZoneCities')
+        ? _parseZoneCities(body)
+        : existing.shipmentZoneCities;
+
     final updated = existing.copyWith(
       name: name,
       description: body['description'] as String? ?? existing.description,
       category: body['category'] as String? ?? existing.category,
-      priceGhs: (body['priceGhs'] as num?)?.toDouble() ?? existing.priceGhs,
+      priceGhs: nextPrice,
+      shipmentFeeGhs: nextShipmentFee,
+      shipmentZoneCities: nextZoneCities,
+      outOfRegionShipmentFeeGhs: nextOutOfRegion,
+      compareAtGhs: nextFlash != null ? nextPrice : existing.compareAtGhs,
       stock: nextStock,
       images: images,
       supports: (body['supports'] as List?)?.cast<String>() ?? existing.supports,
       hasDemoVideo: hasDemoVideo,
       clearDemoVideoUrl: clearDemoVideo && !hasNewVideo,
+      flashSale: nextFlash,
+      clearFlashSale: clearFlash,
       slug: slug.isEmpty ? existing.slug : slug,
+      auctionOnly: body.containsKey('auctionOnly')
+          ? body['auctionOnly'] == true
+          : existing.auctionOnly,
     );
 
     try {
@@ -361,7 +441,10 @@ class SellerRepository {
     final user = _user;
     if (user == null) return const [];
     final seller = await LocalCommerceStore.ensureSellerForUser(user);
-    final local = LocalCommerceStore.listProducts(sellerId: seller.id);
+    final local = LocalCommerceStore.listProducts(
+      sellerId: seller.id,
+      includeAuctionLots: true,
+    );
 
     try {
       final remoteRows = await CloudStore.listDocs(CloudStore.products);
@@ -386,5 +469,41 @@ class SellerRepository {
   Future<Map<String, dynamic>> social(String sellerId) async {
     final res = await _api.get('/api/sellers/$sellerId/social');
     return ApiResponse.asMap(res.data) ?? {};
+  }
+
+  List<String> _parseZoneCities(Map<String, dynamic> body) {
+    final raw = body['shipmentZoneCities'];
+    if (raw is! List) return const [];
+    final seen = <String>{};
+    final cities = <String>[];
+    for (final item in raw) {
+      final name = '$item'.trim();
+      if (name.isEmpty) continue;
+      final key = name.toLowerCase();
+      if (seen.contains(key)) continue;
+      seen.add(key);
+      cities.add(name);
+    }
+    return cities;
+  }
+
+  double _parseOutOfRegionFee(Map<String, dynamic> body) {
+    return (body['outOfRegionShipmentFeeGhs'] as num?)?.toDouble() ?? 0;
+  }
+
+  FlashSale? _parseFlashSale(Map<String, dynamic> body) {
+    final raw = body['flashSale'];
+    if (raw is! Map) return null;
+    try {
+      final sale = FlashSale.fromJson(Map<String, dynamic>.from(raw));
+      if (sale.discountPct < 5 || sale.discountPct > 90) return null;
+      if (sale.endsAt.trim().isEmpty) return null;
+      final end = DateTime.tryParse(sale.endsAt);
+      if (end == null) return null;
+      if (!end.toUtc().isAfter(DateTime.now().toUtc())) return null;
+      return sale;
+    } catch (_) {
+      return null;
+    }
   }
 }

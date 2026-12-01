@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../core/auth/require_auth.dart';
 import '../../core/providers/core_providers.dart';
@@ -55,9 +56,12 @@ class _StorePageState extends ConsumerState<StorePage> {
       final next = _following
           ? await catalog.unfollowSeller(seller.id)
           : await catalog.followSeller(seller.id);
-      ref.invalidate(authStateProvider);
+      final count = catalog.sellerFollowerCount(seller.id);
       if (!mounted) return;
-      setState(() => _following = next);
+      setState(() {
+        _following = next;
+        _seller = seller.copyWith(followers: count);
+      });
     } finally {
       if (mounted) setState(() => _followBusy = false);
     }
@@ -81,10 +85,25 @@ class _StorePageState extends ConsumerState<StorePage> {
     final initial = seller.name.isNotEmpty
         ? seller.name.substring(0, 1).toUpperCase()
         : 'S';
+    final signedIn = ref.watch(authStateProvider).valueOrNull != null;
     return Scaffold(
       appBar: AppBar(
         title: Text(seller.name),
         actions: [
+          if (signedIn)
+            IconButton(
+              tooltip: 'Message',
+              onPressed: () {
+                if (!ensureSignedIn(context, ref, message: 'Sign in to message')) {
+                  return;
+                }
+                final peerId = (seller.ownerUserId?.isNotEmpty == true)
+                    ? seller.ownerUserId!
+                    : seller.id;
+                context.push('/messages/$peerId');
+              },
+              icon: const Icon(Icons.chat_bubble_outline),
+            ),
           TextButton(
             onPressed: _followBusy ? null : _toggleFollow,
             child: Text(_following ? 'Following' : 'Follow account'),
@@ -147,8 +166,30 @@ class _StorePageState extends ConsumerState<StorePage> {
                       ),
                       const SizedBox(height: 4),
                       Text(seller.bio),
+                      if (seller.displayLocation.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Icon(
+                              Icons.location_on_outlined,
+                              size: 16,
+                              color: HubsomColors.forest,
+                            ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                seller.displayLocation,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                       Text(
-                        '${seller.city}, ${seller.region} · ★ ${seller.rating.toStringAsFixed(1)} · ${seller.followers} followers',
+                        '★ ${seller.rating.toStringAsFixed(1)} · ${seller.followers} followers',
                       ),
                       const SizedBox(height: 10),
                       FilledButton.tonal(

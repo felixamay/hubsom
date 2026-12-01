@@ -1,11 +1,14 @@
 import 'dart:convert';
 
+import '../../models/live_gift.dart';
 import '../../models/stream.dart';
 import '../../models/user.dart';
 import '../services/api_client.dart';
 import '../services/api_response.dart';
 import '../services/cloud_store.dart';
+import '../services/gift_store.dart';
 import '../services/local_commerce_store.dart';
+import '../services/local_notification_store.dart';
 import '../services/local_store.dart';
 import 'auth_repository.dart';
 
@@ -135,7 +138,10 @@ class LiveRepository {
       final data = ApiResponse.asMap(res.data);
       final streamMap = data?['stream'] as Map? ?? data;
       if (streamMap != null && streamMap['id'] != null) {
-        return LiveStream.fromJson(Map<String, dynamic>.from(streamMap));
+        final stream =
+            LiveStream.fromJson(Map<String, dynamic>.from(streamMap));
+        await LocalNotificationStore.notifySellerWentLive(stream);
+        return stream;
       }
     } catch (_) {
       // fall through to local engine
@@ -143,11 +149,17 @@ class LiveRepository {
 
     final user = _user;
     if (user == null) throw AuthException('Sign in required');
+    final cover = '${body['cover'] ?? ''}'.trim();
+    if (cover.isEmpty) {
+      throw StateError('Add a thumbnail for Watch live and Live now');
+    }
     final stream = await LocalCommerceStore.createStream(
       user: user,
       title: body['title'] as String? ?? 'Hubsom Live Show',
       description: body['description'] as String? ?? '',
+      cover: cover,
       productIds: (body['productIds'] as List?)?.cast<String>() ?? const [],
+      productQuantities: parseProductQuantities(body['productQuantities']),
       pinnedProductId: body['pinnedProductId'] as String?,
       auctionProductId: body['auctionProductId'] as String?,
       startingBidGhs: (body['startingBidGhs'] as num?)?.toDouble() ?? 50,
@@ -157,6 +169,7 @@ class LiveRepository {
       multiHost: body['multiHost'] as bool? ?? false,
     );
     await _syncStream(stream);
+    await LocalNotificationStore.notifySellerWentLive(stream);
     return stream;
   }
 
@@ -200,15 +213,51 @@ class LiveRepository {
     return updated;
   }
 
-  Future<LiveStream> addProducts(String streamId, List<String> productIds) async {
+  Future<LiveStream> addProducts(
+    String streamId,
+    List<String> productIds, {
+    Map<String, int>? quantities,
+  }) async {
     final user = _user;
     if (user == null) throw AuthException('Sign in required');
     final updated = await LocalCommerceStore.addProductsToStream(
       streamId: streamId,
       user: user,
       productIds: productIds,
+      quantities: quantities,
     );
     if (updated == null) throw StateError('Stream not found');
+    await _syncStream(updated);
+    return updated;
+  }
+
+  Future<LiveStream> reserveLiveUnit(String streamId, String productId) async {
+    final updated = await LocalCommerceStore.decrementLiveQuantity(
+      streamId: streamId,
+      productId: productId,
+    );
+    await _syncStream(updated);
+    return updated;
+  }
+
+  /// Add a listed product to the live bag and start bidding — show stays live.
+  Future<LiveStream> startAuction({
+    required String streamId,
+    required String productId,
+    double? startingBidGhs,
+    double? askingPriceGhs,
+    int durationSeconds = 30,
+  }) async {
+    final user = _user;
+    if (user == null) throw AuthException('Sign in required');
+    final updated = await LocalCommerceStore.startAuctionOnLive(
+      streamId: streamId,
+      user: user,
+      productId: productId,
+      startingBidGhs: startingBidGhs,
+      askingPriceGhs: askingPriceGhs,
+      durationSeconds: durationSeconds,
+    );
     await _syncStream(updated);
     return updated;
   }
@@ -274,6 +323,45 @@ class LiveRepository {
       // ignore remote — always keep local feedback
     }
     return LocalCommerceStore.sendReaction(streamId: streamId, emoji: emoji);
+  }
+
+  Future<HubsomUser> buyGiftPoints({
+    required String packId,
+    required String paymentMethod,
+  }) async {
+    final user = _user;
+    if (user == null) throw AuthException('Sign in required');
+    final pack = GiftCatalog.packById(packId);
+    if (pack == null) throw StateError('Unknown point pack');
+    return GiftStore.buyPoints(
+      user: user,
+      pack: pack,
+      paymentMethod: paymentMethod,
+    );
+  }
+
+  Future<({HubsomUser user, LiveGift gift})> sendGift({
+    required String streamId,
+    required String giftId,
+  }) async {
+    final user = _user;
+    if (user == null) throw AuthException('Sign in required');
+    final result = await GiftStore.sendGift(
+      sender: user,
+      streamId: streamId,
+      giftId: giftId,
+    );
+    await LocalCommerceStore.sendChat(
+      streamId: streamId,
+      user: result.user,
+      text:
+          'sent a ${result.gift.emoji} ${result.gift.name} (${result.gift.costPoints} pts)',
+    );
+    await LocalCommerceStore.sendReaction(
+      streamId: streamId,
+      emoji: result.gift.emoji,
+    );
+    return (user: result.user, gift: result.gift);
   }
 
   List<LiveReaction> recentReactions(String streamId) =>
@@ -350,6 +438,9 @@ class LiveRepository {
       'peakViewers': s.peakViewers,
       'status': s.status,
       'chatCount': LocalCommerceStore.listChat(streamId).length,
+      'giftCount': GiftStore.listLedger()
+          .where((e) => e.kind == 'send' && e.streamId == streamId)
+          .length,
     };
   }
 }

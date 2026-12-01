@@ -128,7 +128,19 @@ class _HuberHubNowPageState extends ConsumerState<HuberHubNowPage> {
                   context.push('/huber/verify');
                   return;
                 }
-                await ref.read(huberRepositoryProvider).setOnline(_profile!, true);
+                double? lat;
+                double? lng;
+                try {
+                  final pin = await ref.read(locationServiceProvider).current();
+                  lat = pin.latitude;
+                  lng = pin.longitude;
+                } catch (_) {}
+                await ref.read(huberRepositoryProvider).setOnline(
+                      _profile!,
+                      true,
+                      latitude: lat,
+                      longitude: lng,
+                    );
                 await _reload();
               },
               child: const Text('Hub Now', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 20)),
@@ -166,9 +178,23 @@ class _HuberHubNowPageState extends ConsumerState<HuberHubNowPage> {
                     label: const Text('Source: Hubsom marketplace'),
                     backgroundColor: HubsomColors.mint,
                   ),
+                  if (offer.pickupDistanceLabel.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      offer.pickupDistanceLabel,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: 20,
+                        color: HubsomColors.huberNavy,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Text('Pickup · ${offer.pickupLabel}, ${offer.pickupCity}'),
-                  Text('Customer · ${offer.recipientName}'),
+                  Text(
+                    'Customer · ${offer.recipientName}'
+                    '${offer.recipientPhone.isNotEmpty ? ' · ${offer.recipientPhone}' : ''}',
+                  ),
                   Text('Drop-off · ${offer.dropoffLine1}, ${offer.dropoffCity}'),
                   Text('Packages · ${offer.itemCount} · ${offer.weightLbs.round()} lbs'),
                   Text('Payout · ${formatGhs(offer.offeredFeeGhs ?? 0)}'),

@@ -6,17 +6,17 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../core/auth/require_auth.dart';
 import '../../core/providers/core_providers.dart';
+import '../../core/services/shipment_fee.dart';
 import '../../core/theme/hubsom_colors.dart';
 import '../../core/utils/money.dart';
-import '../../models/cart.dart';
 import '../../models/message.dart';
 import '../../models/product.dart';
 import '../../models/product_social.dart';
 import '../../models/review.dart';
 import '../../models/seller.dart';
+import '../../widgets/commerce_cta_bar.dart';
 import '../../widgets/hubsom_image.dart';
 import '../../widgets/product_card.dart';
-import '../../widgets/product_demo_video_player.dart';
 
 class ProductDetailPage extends ConsumerStatefulWidget {
   const ProductDetailPage({super.key, required this.productId});
@@ -471,9 +471,6 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
 
   List<_MediaSlide> _slidesFor(Product product) {
     final slides = <_MediaSlide>[];
-    if (product.showsDemoVideo) {
-      slides.add(const _MediaSlide.video());
-    }
     for (final url in product.images) {
       if (url.trim().isEmpty) continue;
       slides.add(_MediaSlide.image(url));
@@ -496,7 +493,6 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
       );
     }
     final product = _product!;
-    final image = product.images.isNotEmpty ? product.images.first : null;
     final slides = _slidesFor(product);
     final mediaHeight =
         (MediaQuery.sizeOf(context).width * 0.95).clamp(260.0, 420.0);
@@ -547,17 +543,6 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
                   itemBuilder: (context, i) {
                     final slide = slides[i];
                     switch (slide.kind) {
-                      case _MediaKind.video:
-                        return ColoredBox(
-                          color: Colors.black,
-                          child: ProductDemoVideoPlayer(
-                            productId: product.id,
-                            remoteUrl: product.demoVideoUrl,
-                            expand: true,
-                            autoplay: false,
-                            borderRadius: 0,
-                          ),
-                        );
                       case _MediaKind.image:
                         return ColoredBox(
                           color: HubsomColors.mist,
@@ -630,6 +615,13 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
                         fontWeight: FontWeight.w900,
                       ),
                 ),
+                if (product.isAuctionLot) ...[
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Auction lot · hidden from store. Sellers tap it on live to start selling.',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ],
                 const SizedBox(height: 6),
                 Text(
                   formatGhs(product.effectivePrice),
@@ -639,6 +631,25 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
                     fontSize: 22,
                   ),
                 ),
+                if (product.hasShipmentFee) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${ShipmentFee.listingLabel(product)} · Huber delivery',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: HubsomColors.forest,
+                    ),
+                  ),
+                  if (product.hasShipmentZones) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      product.outOfRegionShipmentFeeGhs > 0
+                          ? 'In-zone ${product.shipmentZoneCities.join(', ')} · out of region ${formatGhs(product.outOfRegionShipmentFeeGhs)}'
+                          : 'In-zone ${product.shipmentZoneCities.join(', ')}',
+                      style: const TextStyle(fontSize: 12, color: Colors.black54),
+                    ),
+                  ],
+                ],
                 if (product.compareAtGhs != null) ...[
                   const SizedBox(height: 2),
                   Text(
@@ -695,7 +706,11 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
                       _seller!.name,
                       style: const TextStyle(fontWeight: FontWeight.w800),
                     ),
-                    subtitle: Text('${_seller!.city}, ${_seller!.region}'),
+                    subtitle: Text(
+                      _seller!.displayLocation.isEmpty
+                          ? '${_seller!.city}, ${_seller!.region}'
+                          : _seller!.displayLocation,
+                    ),
                     trailing: FilledButton.tonal(
                       onPressed: _followBusy ? null : _toggleFollow,
                       child: Text(_following ? 'Following' : 'Follow'),
@@ -773,8 +788,10 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
                   title: 'Shipping',
                   child: Text(
                     _seller == null
-                        ? 'Delivered across Ghana with Hubsom Huber riders. Typical Accra delivery 1–2 days; other regions 2–5 days after dispatch.'
-                        : 'Ships from ${_seller!.city}, ${_seller!.region}. Hubsom Huber riders deliver across Ghana — Accra usually 1–2 days, other regions 2–5 days after the seller ships.',
+                        ? 'Delivered across Ghana with Hubsom Huber riders. Typical Accra delivery 1–2 days; other regions 2–5 days after dispatch. The shipment fee for your GPS city is sent after you purchase.'
+                        : product.hasShipmentZones
+                            ? 'Ships from ${_seller!.city}, ${_seller!.region}. In-zone cities: ${product.shipmentZoneCities.join(', ')}. Out of region ${product.outOfRegionShipmentFeeGhs > 0 ? formatGhs(product.outOfRegionShipmentFeeGhs) : 'quoted after purchase'}. Your fee is sent after you buy.'
+                            : 'Ships from ${_seller!.city}, ${_seller!.region}. Hubsom Huber riders deliver across Ghana — Accra usually 1–2 days, other regions 2–5 days after the seller ships.',
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -918,78 +935,50 @@ class _ProductDetailPageState extends ConsumerState<ProductDetailPage> {
           ),
         ],
       ),
-      bottomNavigationBar: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: product.stock <= 0
-                      ? null
-                      : () async {
-                          await ref.read(cartProvider.notifier).add(
-                                CartItem(
-                                  productId: product.id,
-                                  quantity: 1,
-                                  source: 'buy-now',
-                                  name: product.name,
-                                  priceGhs: product.effectivePrice,
-                                  image: image,
-                                  category: product.category,
-                                ),
-                              );
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Added to cart')),
-                            );
-                          }
-                        },
-                  child: Text(product.stock <= 0 ? 'Sold out' : 'Add to cart'),
+      bottomNavigationBar: product.isAuctionLot
+          ? null
+          : ProductPurchaseBar(
+        inStock: product.stock > 0,
+        onAddToCart: () async {
+          await ref.read(cartProvider.notifier).addProduct(
+                product,
+                source: 'buy-now',
+              );
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('${product.name} added to cart'),
+                action: SnackBarAction(
+                  label: 'View cart',
+                  onPressed: () => context.push('/cart'),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: FilledButton(
-                  onPressed: product.stock <= 0
-                      ? null
-                      : () async {
-                          if (!ensureSignedIn(
-                            context,
-                            ref,
-                            message: 'Sign in to buy',
-                          )) {
-                            return;
-                          }
-                          await ref.read(cartProvider.notifier).add(
-                                CartItem(
-                                  productId: product.id,
-                                  quantity: 1,
-                                  source: 'buy-now',
-                                  name: product.name,
-                                  priceGhs: product.effectivePrice,
-                                  image: image,
-                                  category: product.category,
-                                ),
-                              );
-                          if (context.mounted) context.push('/checkout');
-                        },
-                  child: Text(product.stock <= 0 ? 'Sold out' : 'Buy now'),
-                ),
-              ),
-            ],
-          ),
-        ),
+            );
+          }
+        },
+        onBuyNow: () async {
+          if (!ensureSignedIn(
+            context,
+            ref,
+            message: 'Sign in to buy',
+          )) {
+            return;
+          }
+          await ref.read(cartProvider.notifier).addProduct(
+                product,
+                source: 'buy-now',
+              );
+          if (context.mounted) context.push('/checkout');
+        },
       ),
     );
   }
 }
 
-enum _MediaKind { video, image, placeholder }
+enum _MediaKind { image, placeholder }
 
 class _MediaSlide {
   const _MediaSlide._(this.kind, this.url);
-  const _MediaSlide.video() : this._(_MediaKind.video, null);
   const _MediaSlide.image(String url) : this._(_MediaKind.image, url);
   const _MediaSlide.placeholder() : this._(_MediaKind.placeholder, null);
 

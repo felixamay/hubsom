@@ -4,13 +4,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_web_plugins/url_strategy.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
+import 'core/auth/idle_session_guard.dart';
 import 'core/config/app_config.dart';
 import 'core/providers/core_providers.dart';
 import 'core/services/firebase_bootstrap.dart';
 import 'core/services/cloud_store.dart';
+import 'core/services/local_blob_store.dart';
 import 'core/services/local_commerce_store.dart';
 import 'core/services/local_store.dart';
 import 'core/services/product_demo_video_store.dart';
+import 'core/services/storage_media.dart';
 import 'core/theme/hubsom_theme.dart';
 import 'features/shell/app_router.dart';
 
@@ -22,10 +25,16 @@ Future<void> main() async {
   AppConfig.load();
   await Hive.initFlutter();
   await LocalStore.init();
+  await LocalBlobStore.init();
+  LocalStore.quotaMigrator = StorageMedia.migratePrefsBlobs;
   await ProductDemoVideoStore.init();
+  await StorageMedia.migratePrefsBlobs();
   await LocalCommerceStore.migrateClearDemoOnce();
   await FirebaseBootstrap.init();
-  await CloudStore.hydrateLocalCache();
+  // Catalog download must not hold the HTML "Loading…" splash. Home still
+  // refreshes from the cloud after the first frame.
+  // ignore: unawaited_futures
+  CloudStore.hydrateLocalCache();
   runApp(const ProviderScope(child: HubsomApp()));
 }
 
@@ -54,6 +63,9 @@ class _HubsomAppState extends ConsumerState<HubsomApp> {
       debugShowCheckedModeBanner: false,
       theme: HubsomTheme.light(),
       routerConfig: router,
+      builder: (context, child) {
+        return IdleSessionGuard(child: child ?? const SizedBox.shrink());
+      },
     );
   }
 }

@@ -10,6 +10,7 @@ import 'package:hubsom_app/core/repositories/seller_repository.dart';
 import 'package:hubsom_app/core/services/api_client.dart';
 import 'package:hubsom_app/core/services/cloud_store.dart';
 import 'package:hubsom_app/core/services/local_commerce_store.dart';
+import 'package:hubsom_app/core/services/local_huber_store.dart';
 import 'package:hubsom_app/core/services/local_store.dart';
 import 'package:hubsom_app/models/stream.dart';
 import 'package:hubsom_app/models/user.dart';
@@ -58,6 +59,7 @@ void main() {
     return LocalCommerceStore.createStream(
       user: seller,
       title: 'Sunday live bargains',
+      cover: 'https://cdn.hubsom.test/live-thumb.jpg',
       productIds: [product.id],
       pinnedProductId: product.id,
       auctionProductId: product.id,
@@ -151,13 +153,30 @@ void main() {
     expect(order.lines.first.sellerId, stream.sellerId);
     expect(order.status, 'paid');
 
-    final sold = LocalCommerceStore.getStream(stream.id)!.auction!;
-    expect(sold.status, 'sold');
-    expect(sold.orderId, order.id);
+    final live = LocalCommerceStore.getStream(stream.id)!;
+    expect(live.offeredQty(auction.productId), 2);
+    expect(live.auction!.isOpen, isTrue);
+    expect(live.auction!.id, isNot(auction.id));
+    expect(live.auction!.productId, auction.productId);
+    expect(live.auction!.startingBidGhs, auction.startingBidGhs);
+    expect(
+      LocalCommerceStore.listChat(stream.id).any(
+        (m) =>
+            m.text.contains('🏆') &&
+            m.text.contains('Kojo Bidder') &&
+            m.text.contains('150 GHS'),
+      ),
+      isTrue,
+    );
+    expect(
+      LocalCommerceStore.listChat(stream.id).any(
+        (m) => m.text.contains('Next') && m.text.contains('2 left'),
+      ),
+      isTrue,
+    );
 
-    // Idempotent.
-    final again = await LocalCommerceStore.finalizeAuction(stream.id);
-    expect(again?.id, order.id);
+    // New lot is still counting down.
+    expect(await LocalCommerceStore.finalizeAuction(stream.id), isNull);
   });
 
   test('unmet asking price does not sell — seller can extend', () async {
@@ -213,6 +232,108 @@ void main() {
     expect(updated.productIds, contains(extra.id));
   });
 
+  test('host can auction another listed product without ending live', () async {
+    final stream = await goLive();
+    final firstLot = stream.auction!.id;
+    final extra = await LocalCommerceStore.createProduct(
+      user: seller,
+      name: 'Beaded bag',
+      description: 'Next lot',
+      category: 'fashion',
+      priceGhs: 90,
+      stock: 2,
+      images: const ['a', 'b', 'c'],
+    );
+
+    final next = await LocalCommerceStore.startAuctionOnLive(
+      streamId: stream.id,
+      user: seller,
+      productId: extra.id,
+    );
+
+    expect(next.isLive, isTrue);
+    expect(next.status, 'live');
+    expect(next.endedAt, isNull);
+    expect(next.productIds, contains(stream.productIds.first));
+    expect(next.productIds, contains(extra.id));
+    expect(next.pinnedProductId, extra.id);
+    expect(next.auction, isNotNull);
+    expect(next.auction!.productId, extra.id);
+    expect(next.auction!.isOpen, isTrue);
+    expect(next.auction!.id, isNot(firstLot));
+    expect(next.isLiveAuction, isTrue);
+
+    expect(
+      () => LocalCommerceStore.startAuctionOnLive(
+        streamId: stream.id,
+        user: seller,
+        productId: extra.id,
+      ),
+      throwsA(isA<StateError>()),
+    );
+  });
+
+  test('sell-only live can start an auction later', () async {
+    final product = await LocalCommerceStore.createProduct(
+      user: seller,
+      name: 'Wax print',
+      description: 'Buy now first',
+      category: 'fashion',
+      priceGhs: 120,
+      stock: 4,
+      images: const ['a', 'b', 'c'],
+    );
+    final stream = await LocalCommerceStore.createStream(
+      user: seller,
+      title: 'Sell then auction',
+      cover: 'https://cdn.hubsom.test/live-thumb.jpg',
+      productIds: [product.id],
+      pinnedProductId: product.id,
+    );
+    expect(stream.auction, isNull);
+    expect(stream.isLive, isTrue);
+
+    final next = await LocalCommerceStore.startAuctionOnLive(
+      streamId: stream.id,
+      user: seller,
+      productId: product.id,
+    );
+    expect(next.isLive, isTrue);
+    expect(next.auction?.productId, product.id);
+    expect(next.auction?.isOpen, isTrue);
+    expect(next.pinnedProductId, product.id);
+  });
+
+  test('switching lots finalizes a winning bid then keeps the show live', () async {
+    final stream = await goLive();
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 150,
+      bidder: bidder,
+    );
+    final extra = await LocalCommerceStore.createProduct(
+      user: seller,
+      name: 'Second lot',
+      description: 'After a sale',
+      category: 'fashion',
+      priceGhs: 70,
+      stock: 1,
+      images: const ['a', 'b', 'c'],
+    );
+
+    final next = await LocalCommerceStore.startAuctionOnLive(
+      streamId: stream.id,
+      user: seller,
+      productId: extra.id,
+    );
+    expect(next.isLive, isTrue);
+    expect(next.auction!.productId, extra.id);
+    expect(next.auction!.isOpen, isTrue);
+
+    final orders = LocalHuberStore.listOrders();
+    expect(orders.any((o) => o.streamId == stream.id), isTrue);
+  });
+
   test('host can create a real product and attach it to a live show', () async {
     final stream = await goLive();
     await LocalStore.setSessionToken('host-sess');
@@ -233,6 +354,24 @@ void main() {
     final pinned = await live.pinProduct(stream.id, created.id);
     expect(withProduct.productIds, contains(created.id));
     expect(pinned.pinnedProductId, created.id);
+
+    final extra = await LocalCommerceStore.createProduct(
+      user: seller,
+      name: 'Auction drop',
+      description: 'Listed then auctioned mid-live',
+      category: 'fashion',
+      priceGhs: 80,
+      stock: 2,
+      images: const ['a', 'b', 'c'],
+    );
+    final auctioned = await live.startAuction(
+      streamId: stream.id,
+      productId: extra.id,
+    );
+    expect(auctioned.isLive, isTrue);
+    expect(auctioned.productIds, contains(extra.id));
+    expect(auctioned.auction?.productId, extra.id);
+    expect(auctioned.auction?.isOpen, isTrue);
     // Seller repo still available for create path used by UI.
     expect(SellerRepository(ApiClient()), isNotNull);
   });
@@ -286,17 +425,29 @@ void main() {
   });
 
 
-  test('closed unsold auctions stay on Auctions; sold do not (no history dump)', () async {
+  test('closed unsold auctions are not listed — only live open lots', () async {
     final stream = await goLive();
     final open = stream.auction!;
     expect(open.remainsOnAuctions, isTrue);
+    expect(stream.isLiveAuction, isTrue);
+    expect(LocalCommerceStore.listLiveAuctions().map((s) => s.id), contains(stream.id));
 
     final closed = open.copyWith(status: 'closed');
     expect(closed.isSold, isFalse);
-    expect(closed.remainsOnAuctions, isTrue);
+    expect(closed.isOpen, isFalse);
+    expect(closed.remainsOnAuctions, isFalse);
 
     final reserve = open.copyWith(status: 'reserve_not_met');
-    expect(reserve.remainsOnAuctions, isTrue);
+    expect(reserve.remainsOnAuctions, isFalse);
+
+    await LocalCommerceStore.updateStream(stream.id, auction: closed);
+    final stillLive = LocalCommerceStore.getStream(stream.id)!;
+    expect(stillLive.isLive, isTrue);
+    expect(stillLive.isLiveAuction, isFalse);
+    expect(
+      LocalCommerceStore.listLiveAuctions().any((s) => s.id == stream.id),
+      isFalse,
+    );
 
     final sold = open.copyWith(status: 'sold', orderId: 'ord_1');
     expect(sold.isSold, isTrue);
@@ -305,7 +456,100 @@ void main() {
     await LocalCommerceStore.updateStream(stream.id, end: true);
     final endedShow = LocalCommerceStore.getStream(stream.id)!;
     expect(endedShow.auction?.status, 'closed');
-    expect(endedShow.auction?.remainsOnAuctions, isTrue);
+    expect(endedShow.auction?.remainsOnAuctions, isFalse);
+    expect(endedShow.isLiveAuction, isFalse);
     expect(LocalCommerceStore.getProduct(open.productId), isNotNull);
+  });
+
+  test('last auction unit stays sold and host can list it again', () async {
+    final product = await LocalCommerceStore.createProduct(
+      user: seller,
+      name: 'One left',
+      description: 'Last unit',
+      category: 'fashion',
+      priceGhs: 90,
+      stock: 4,
+      images: const ['a', 'b', 'c'],
+    );
+    final stream = await LocalCommerceStore.createStream(
+      user: seller,
+      title: 'Last lot',
+      cover: 'https://cdn.hubsom.test/live-thumb.jpg',
+      productIds: [product.id],
+      productQuantities: {product.id: 1},
+      pinnedProductId: product.id,
+      auctionProductId: product.id,
+      startingBidGhs: 40,
+      askingPriceGhs: 40,
+    );
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 50,
+      bidder: bidder,
+    );
+    await LocalCommerceStore.updateStream(
+      stream.id,
+      auction: LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+            endsAt: DateTime.now()
+                .toUtc()
+                .subtract(const Duration(seconds: 1))
+                .toIso8601String(),
+          ),
+    );
+    final order = await LocalCommerceStore.finalizeAuction(stream.id);
+    expect(order, isNotNull);
+    final after = LocalCommerceStore.getStream(stream.id)!;
+    expect(after.isLive, isTrue);
+    expect(after.offeredQty(product.id), 0);
+    expect(after.auction!.isSold, isTrue);
+    expect(after.auction!.id, stream.auction!.id);
+
+    final again = await LocalCommerceStore.startAuctionOnLive(
+      streamId: stream.id,
+      user: seller,
+      productId: product.id,
+    );
+    expect(again.isLive, isTrue);
+    expect(again.auction!.isOpen, isTrue);
+    expect(again.auction!.productId, product.id);
+    expect(again.offeredQty(product.id), 1);
+  });
+
+  test('unmet ask does not auto-relist the next unit', () async {
+    final stream = await goLive();
+    final productId = stream.auction!.productId;
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: stream.auction!.nextMinBidGhs,
+      bidder: bidder,
+    );
+    await LocalCommerceStore.updateStream(
+      stream.id,
+      auction: LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+            endsAt: DateTime.now()
+                .toUtc()
+                .subtract(const Duration(seconds: 1))
+                .toIso8601String(),
+          ),
+    );
+    expect(await LocalCommerceStore.finalizeAuction(stream.id), isNull);
+    final reserved = LocalCommerceStore.getStream(stream.id)!;
+    expect(reserved.auction!.awaitingExtend, isTrue);
+    expect(reserved.offeredQty(productId), 3);
+    expect(reserved.auction!.id, stream.auction!.id);
+  });
+
+  test('isLiveAuction is only true for an open auction on a live show', () async {
+    final stream = await goLive();
+    expect(stream.isLive, isTrue);
+    expect(stream.auction?.isOpen, isTrue);
+    expect(stream.isLiveAuction, isTrue);
+
+    await LocalCommerceStore.updateStream(stream.id, end: true);
+    expect(LocalCommerceStore.getStream(stream.id)!.isLiveAuction, isFalse);
+    expect(
+      LocalCommerceStore.listLiveAuctions().any((s) => s.id == stream.id),
+      isFalse,
+    );
   });
 }
