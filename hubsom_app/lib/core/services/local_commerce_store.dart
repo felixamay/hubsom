@@ -978,12 +978,40 @@ class LocalCommerceStore {
     return list;
   }
 
+  /// Checkout writes `pending_payment` before money is captured. Only settled
+  /// statuses count as a real purchase for reviews.
+  static bool orderStatusCountsAsPurchase(String status) {
+    switch (status) {
+      case 'paid':
+      case 'processing':
+      case 'fulfilled':
+      case 'shipped':
+      case 'delivered':
+      case 'out_for_delivery':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  static bool userHasPurchasedProduct(String userId, String productId) {
+    for (final order in LocalHuberStore.listOrders()) {
+      if (order.userId != userId) continue;
+      if (!orderStatusCountsAsPurchase(order.status)) continue;
+      if (order.lines.any((line) => line.productId == productId)) return true;
+    }
+    return false;
+  }
+
   static Future<ProductReview> addReview({
     required String productId,
     required HubsomUser user,
     required int rating,
     required String comment,
   }) async {
+    if (!userHasPurchasedProduct(user.id, productId)) {
+      throw StateError('Buy this product before leaving a review');
+    }
     final clamped = rating.clamp(1, 5);
     final review = ProductReview(
       id: 'rev-${_uuid.v4().substring(0, 8)}',

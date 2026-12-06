@@ -263,8 +263,13 @@ class CatalogRepository {
         data: {'rating': rating, 'comment': comment},
       );
       final data = ApiResponse.asMap(res.data);
-      if (data != null && data['id'] != null) {
-        return ProductReview.fromJson(data);
+      if (data != null && data['error'] == null) {
+        final reviewMap = data['review'] as Map? ?? data;
+        if (reviewMap['id'] != null) {
+          return ProductReview.fromJson(
+            Map<String, dynamic>.from(reviewMap),
+          );
+        }
       }
     } catch (_) {}
     return LocalCommerceStore.addReview(
