@@ -1,4 +1,5 @@
 import { readJsonFile, writeJsonFile } from "@/lib/data/persist";
+import { orderStatusCountsAsPurchase } from "@/lib/purchase";
 import {
   formatShippingBlock,
   mapsSearchUrl,
@@ -10,6 +11,8 @@ import type {
   OrderShipping,
   OrderStatus,
 } from "@/types/orders";
+
+export { orderStatusCountsAsPurchase };
 
 export type {
   GeoLocation,
@@ -119,7 +122,7 @@ export async function getOrderStats() {
   return { revenueGhs, unitsSold, uniqueBuyers: buyers, orderCount: orders.length };
 }
 
-/** True when the user has a non-cancelled order that includes this product. */
+/** True when the user has a paid/fulfilled order that includes this product. */
 export async function userHasPurchasedProduct(
   userId: string,
   productId: string,
@@ -127,7 +130,7 @@ export async function userHasPurchasedProduct(
   const orders = await listOrdersByUser(userId);
   return orders.some(
     (order) =>
-      order.status !== "cancelled" &&
+      orderStatusCountsAsPurchase(order.status) &&
       order.lines.some((line) => line.productId === productId),
   );
 }
@@ -139,7 +142,7 @@ export async function listPurchasedProductIds(
   const orders = await listOrdersByUser(userId);
   const ids = new Set<string>();
   for (const order of orders) {
-    if (order.status === "cancelled") continue;
+    if (!orderStatusCountsAsPurchase(order.status)) continue;
     for (const line of order.lines) ids.add(line.productId);
   }
   return Array.from(ids);

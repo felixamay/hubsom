@@ -9,8 +9,10 @@ import 'package:hubsom_app/core/repositories/catalog_repository.dart';
 import 'package:hubsom_app/core/services/api_client.dart';
 import 'package:hubsom_app/core/services/cloud_store.dart';
 import 'package:hubsom_app/core/services/local_commerce_store.dart';
+import 'package:hubsom_app/core/services/local_huber_store.dart';
 import 'package:hubsom_app/core/services/local_store.dart';
 import 'package:hubsom_app/core/services/product_demo_video_store.dart';
+import 'package:hubsom_app/models/order.dart';
 import 'package:hubsom_app/models/user.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -37,6 +39,34 @@ void main() {
     );
   });
 
+  Future<void> _seedPaidOrder({
+    required String orderId,
+    required String userId,
+    required String productId,
+    String status = 'paid',
+  }) {
+    return LocalHuberStore.saveOrder(
+      Order(
+        id: orderId,
+        subtotalGhs: 80,
+        status: status,
+        userId: userId,
+        lines: [
+          OrderLine(
+            productId: productId,
+            sellerId: 'seller-u1',
+            name: 'Reviewable lamp',
+            quantity: 1,
+            unitPriceGhs: 80,
+            lineTotalGhs: 80,
+            category: 'home',
+          ),
+        ],
+        createdAt: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
+  }
+
   test('reviews persist locally and update product aggregates', () async {
     final user = HubsomUser.fromJson(
       Map<String, dynamic>.from(jsonDecode(LocalStore.userJson!) as Map),
@@ -50,6 +80,11 @@ void main() {
       priceGhs: 80,
       stock: 3,
       images: const ['a', 'b', 'c'],
+    );
+    await _seedPaidOrder(
+      orderId: 'ord_paid_lamp',
+      userId: user.id,
+      productId: product.id,
     );
 
     final catalog = CatalogRepository(ApiClient());
@@ -65,6 +100,49 @@ void main() {
         .firstWhere((p) => p.id == product.id);
     expect(updated.reviewCount, 1);
     expect(updated.rating, 4.0);
+  });
+
+  test('unpaid checkout does not unlock a product review', () async {
+    final user = HubsomUser.fromJson(
+      Map<String, dynamic>.from(jsonDecode(LocalStore.userJson!) as Map),
+    );
+    await LocalCommerceStore.ensureSellerForUser(user);
+    final product = await LocalCommerceStore.createProduct(
+      user: user,
+      name: 'Unpaid stool',
+      description: 'Wood',
+      category: 'home',
+      priceGhs: 40,
+      stock: 2,
+      images: const ['a', 'b', 'c'],
+    );
+    await _seedPaidOrder(
+      orderId: 'ord_pending_stool',
+      userId: user.id,
+      productId: product.id,
+      status: 'pending_payment',
+    );
+
+    expect(
+      LocalCommerceStore.userHasPurchasedProduct(user.id, product.id),
+      isFalse,
+    );
+    final catalog = CatalogRepository(ApiClient());
+    await expectLater(
+      catalog.submitReview(
+        product.id,
+        rating: 5,
+        comment: 'Never paid',
+      ),
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          contains('Buy this product'),
+        ),
+      ),
+    );
+    expect(LocalCommerceStore.listReviews(product.id), isEmpty);
   });
 
   test('shop video requires linked products and stores bytes by video id',
