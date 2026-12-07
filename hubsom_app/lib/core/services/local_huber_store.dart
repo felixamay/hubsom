@@ -432,6 +432,32 @@ class LocalHuberStore {
     if (offer.isExpired) throw StateError('This offer has expired');
     if (!offer.isOpen) throw StateError('This offer is no longer open');
 
+    final shipment = getShipment(offer.shipmentId);
+    if (shipment != null) {
+      final takenBy = shipment.assignedHuberId;
+      if (takenBy != null && takenBy.isNotEmpty && takenBy != driver.id) {
+        throw StateError('Another rider already accepted this delivery');
+      }
+      const unavailable = {
+        'assigned',
+        'shipped',
+        'out_for_delivery',
+        'delivered',
+        'cancelled',
+      };
+      if (unavailable.contains(shipment.status) && takenBy != driver.id) {
+        throw StateError('This delivery is no longer available');
+      }
+      if (takenBy == driver.id) {
+        for (final existing in listDeliveries()) {
+          if (existing.shipmentId == shipment.id &&
+              existing.huberId == driver.id) {
+            return existing;
+          }
+        }
+      }
+    }
+
     final now = DateTime.now().toUtc().toIso8601String();
     for (var i = 0; i < offers.length; i++) {
       if (offers[i].id == offerId) {
@@ -442,7 +468,6 @@ class LocalHuberStore {
     }
     await _saveOffers(offers);
 
-    final shipment = getShipment(offer.shipmentId);
     if (shipment != null) {
       await saveShipment(
         shipment.copyWith(
