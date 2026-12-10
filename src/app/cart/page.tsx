@@ -56,8 +56,11 @@ export default function CartPage() {
         return;
       }
       clear();
+      const ids = Array.isArray(data.orderIds)
+        ? (data.orderIds as string[]).join(", ")
+        : data.orderId;
       setStatus(
-        `Order ${data.orderId} created · ${formatGhs(data.subtotalGhs)} · shipping sent to seller`,
+        `Order ${ids} created · ${formatGhs(data.subtotalGhs)} · shipping sent to seller`,
       );
     } finally {
       setLoading(false);

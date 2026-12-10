@@ -9,6 +9,7 @@ import '../../models/user.dart';
 import '../config/app_config.dart';
 import 'api_client.dart';
 import 'api_response.dart';
+import 'local_commerce_store.dart';
 import 'local_huber_store.dart';
 import 'local_store.dart';
 
@@ -54,12 +55,18 @@ class PaymentService {
     } catch (_) {}
 
     final user = _sessionUser();
-    final lines = items.map((e) {
+    final bySeller = <String, List<OrderLine>>{};
+    for (final e in items) {
       final qty = (e['quantity'] as num?)?.toInt() ?? 1;
       final price = (e['priceGhs'] as num?)?.toDouble() ?? 0;
-      return OrderLine(
-        productId: '${e['productId'] ?? ''}',
-        sellerId: e['sellerId'] as String?,
+      final productId = '${e['productId'] ?? ''}';
+      final sellerId = (e['sellerId'] as String?)?.trim().isNotEmpty == true
+          ? e['sellerId'] as String
+          : LocalCommerceStore.getProduct(productId)?.sellerId ??
+              'seller-unknown';
+      final line = OrderLine(
+        productId: productId,
+        sellerId: sellerId,
         name: '${e['name'] ?? 'Item'}',
         image: e['image'] as String?,
         quantity: qty,
@@ -67,25 +74,42 @@ class PaymentService {
         lineTotalGhs: price * qty,
         category: '${e['category'] ?? 'miscellaneous'}',
       );
-    }).toList();
-    final subtotal = lines.fold<double>(0, (s, e) => s + e.lineTotalGhs);
+      bySeller.putIfAbsent(sellerId, () => []).add(line);
+    }
     final dest = OrderShipping.fromJson(shipping);
-    final order = Order(
-      id: 'ord_${const Uuid().v4().replaceAll('-', '').substring(0, 10)}',
-      subtotalGhs: subtotal,
-      status: 'paid',
-      userId: user?.id,
-      buyerName: dest.recipientName,
-      buyerEmail: user?.email,
-      streamId: streamId,
-      oneTap: oneTap,
-      lines: lines,
-      shipping: dest,
-      paymentMethods: paymentMethods,
-      createdAt: DateTime.now().toUtc().toIso8601String(),
-    );
-    await LocalHuberStore.saveOrder(order);
-    return {'ok': true, 'order': order.toJson()};
+    final now = DateTime.now().toUtc().toIso8601String();
+    final orders = <Order>[];
+    for (final entry in bySeller.entries) {
+      final sellerLines = entry.value;
+      final subtotal = sellerLines.fold<double>(0, (s, e) => s + e.lineTotalGhs);
+      final order = Order(
+        id: 'ord_${const Uuid().v4().replaceAll('-', '').substring(0, 10)}',
+        subtotalGhs: subtotal,
+        status: 'paid',
+        userId: user?.id,
+        buyerName: dest.recipientName,
+        buyerEmail: user?.email,
+        streamId: streamId,
+        oneTap: oneTap,
+        lines: sellerLines,
+        shipping: dest,
+        paymentMethods: paymentMethods,
+        createdAt: now,
+      );
+      await LocalHuberStore.saveOrder(order);
+      orders.add(order);
+    }
+    if (orders.isEmpty) {
+      throw StateError('Checkout failed');
+    }
+    final primary = orders.first;
+    return {
+      'ok': true,
+      'order': primary.toJson(),
+      'orderId': primary.id,
+      'orderIds': orders.map((o) => o.id).toList(),
+      'orders': orders.map((o) => o.toJson()).toList(),
+    };
   }
 
   HubsomUser? _sessionUser() {

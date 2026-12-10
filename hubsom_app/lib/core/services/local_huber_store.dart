@@ -165,10 +165,39 @@ class LocalHuberStore {
     return null;
   }
 
-  static Future<Order> updateOrderStatus(String orderId, String status) async {
+  static Future<Order> updateOrderStatus(
+    String orderId,
+    String status, {
+    String? actingSellerId,
+  }) async {
     final current = getOrder(orderId);
     if (current == null) throw StateError('Order not found');
+    if (actingSellerId != null &&
+        actingSellerId.isNotEmpty &&
+        !_sellerOwnsOrder(current, actingSellerId)) {
+      throw StateError('Not your order');
+    }
     return saveOrder(current.copyWith(status: status));
+  }
+
+  /// Lines this seller may ship. Legacy rows with no sellerId stay on the
+  /// consolidating seller only when the order has no other store's lines.
+  static List<OrderLine> _linesForSeller(Order order, String sellerId) {
+    final mine = order.lines.where((l) => l.sellerId == sellerId).toList();
+    if (mine.isNotEmpty) return mine;
+    final unlabeled = order.lines
+        .where((l) => l.sellerId == null || l.sellerId!.isEmpty)
+        .toList();
+    if (unlabeled.isNotEmpty &&
+        order.lines.every((l) => l.sellerId == null || l.sellerId!.isEmpty)) {
+      return unlabeled;
+    }
+    return const [];
+  }
+
+  static bool _sellerOwnsOrder(Order order, String sellerId) {
+    return order.lines.isNotEmpty &&
+        order.lines.every((l) => l.sellerId == sellerId);
   }
 
   static Future<void> syncOrdersForShipment(
@@ -181,6 +210,11 @@ class LocalHuberStore {
       if (order.status == orderStatus) continue;
       // Don't regress delivered / cancelled.
       if (order.status == 'delivered' || order.status == 'cancelled') continue;
+      // Mixed-cart leftovers: never let seller A flip seller B's lines.
+      if (shipment.sellerId.isNotEmpty &&
+          !_sellerOwnsOrder(order, shipment.sellerId)) {
+        continue;
+      }
       await saveOrder(order.copyWith(status: orderStatus));
     }
   }
@@ -237,7 +271,11 @@ class LocalHuberStore {
     }
     final items = <ShipmentItem>[];
     for (final order in orders) {
-      for (final line in order.lines) {
+      final myLines = _linesForSeller(order, sellerId);
+      if (myLines.isEmpty) {
+        throw StateError('Order ${order.id} has none of your products');
+      }
+      for (final line in myLines) {
         items.add(
           ShipmentItem(
             orderId: order.id,
