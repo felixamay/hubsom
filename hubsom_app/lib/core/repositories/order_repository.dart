@@ -96,7 +96,11 @@ class OrderRepository {
     if (status == null || status.isEmpty) {
       throw StateError('Order update failed');
     }
-    return LocalHuberStore.updateOrderStatus(orderId, status);
+    return LocalHuberStore.updateOrderStatus(
+      orderId,
+      status,
+      actingSellerId: _sessionUser?.sellerId,
+    );
   }
 
   Future<Shipment> markShipmentShipped(String shipmentId) async {

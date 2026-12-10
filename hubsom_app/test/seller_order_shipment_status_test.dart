@@ -101,4 +101,60 @@ void main() {
     expect(LocalHuberStore.getShipment(shipment.id)?.status, 'delivered');
     expect(LocalHuberStore.getOrder(order.id)?.status, 'delivered');
   });
+
+  test('mixed-cart order cannot be fulfilled by one store or ship the other store',
+      () async {
+    final mixed = Order(
+      id: 'ord_mixed_1',
+      subtotalGhs: 150,
+      status: 'paid',
+      lines: const [
+        OrderLine(
+          productId: 'p-a',
+          sellerId: 'seller-a',
+          name: 'Wax print',
+          quantity: 1,
+          unitPriceGhs: 80,
+          lineTotalGhs: 80,
+          category: 'fashion',
+        ),
+        OrderLine(
+          productId: 'p-b',
+          sellerId: 'seller-b',
+          name: 'Shea butter',
+          quantity: 1,
+          unitPriceGhs: 70,
+          lineTotalGhs: 70,
+          category: 'beauty-personal-care',
+        ),
+      ],
+      shipping: const OrderShipping(
+        recipientName: 'Kojo Buyer',
+        phone: '0241111111',
+        line1: '12 Spintex Rd',
+        city: 'Accra',
+        region: 'Greater Accra',
+      ),
+      createdAt: DateTime.now().toUtc().toIso8601String(),
+    );
+    await LocalHuberStore.saveOrder(mixed);
+
+    await expectLater(
+      LocalHuberStore.updateOrderStatus(
+        mixed.id,
+        'fulfilled',
+        actingSellerId: 'seller-a',
+      ),
+      throwsA(isA<StateError>()),
+    );
+    expect(LocalHuberStore.getOrder(mixed.id)?.status, 'paid');
+
+    final shipment = await LocalHuberStore.createShipmentFromOrders(
+      orderIds: [mixed.id],
+      sellerId: 'seller-a',
+      createdByUserId: 'seller-a',
+    );
+    expect(shipment.items.map((i) => i.productId), ['p-a']);
+    expect(LocalHuberStore.getOrder(mixed.id)?.status, 'paid');
+  });
 }

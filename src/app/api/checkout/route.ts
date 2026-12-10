@@ -4,6 +4,7 @@ import {
   createOrder,
   formatShippingBlock,
   normalizeShipping,
+  type Order,
   type OrderShipping,
 } from "@/lib/data/orders";
 import { sendDirectMessage } from "@/lib/data/messages";
@@ -11,6 +12,10 @@ import { adjustProductStock, getProduct } from "@/lib/data/products";
 import { getSeller } from "@/lib/data/sellers";
 import { getUserById, listUsers, upsertAddress } from "@/lib/data/users";
 import { formatGhs } from "@/lib/currency";
+import {
+  groupLinesBySeller,
+  subtotalForLines,
+} from "@/lib/orders/seller-scope";
 import { getEffectivePrice } from "@/lib/pricing";
 import type { ProductCategory } from "@/types";
 
@@ -99,54 +104,69 @@ export async function POST(request: Request) {
       });
     }
 
-    const subtotalGhs = lines.reduce((sum, l) => sum + l.lineTotalGhs, 0);
+    const bySeller = groupLinesBySeller(lines);
+    if (bySeller.size === 0) {
+      return NextResponse.json(
+        { error: "Each item needs a seller before checkout" },
+        { status: 400 },
+      );
+    }
+
+    const subtotalGhs = subtotalForLines(lines);
 
     for (const line of lines) {
       await adjustProductStock(line.productId, -line.quantity);
     }
 
-    const order = await createOrder({
-      currency: "GHS",
-      subtotalGhs,
-      status: "pending_payment",
-      userId,
-      buyerName: user?.name || session?.user?.name || shipping.recipientName,
-      buyerEmail: user?.email || session?.user?.email || undefined,
-      streamId: body.streamId,
-      oneTap: Boolean(body.oneTap),
-      lines,
-      shipping,
-      paymentMethods: ["Mobile Money", "Card", "Hubsom Pay"],
-      deliveryEstimate: "Same-day Accra · 1–3 days nationwide",
-    });
+    const buyerName =
+      user?.name || session?.user?.name || shipping.recipientName;
+    const buyerEmail = user?.email || session?.user?.email || undefined;
+    const paymentMethods = ["Mobile Money", "Card", "Hubsom Pay"] as const;
+    const deliveryEstimate = "Same-day Accra · 1–3 days nationwide";
 
-    // Notify each seller with product lines + shipping for their items.
-    const bySeller = new Map<string, typeof lines>();
-    for (const line of lines) {
-      const list = bySeller.get(line.sellerId) ?? [];
-      list.push(line);
-      bySeller.set(line.sellerId, list);
+    // One order per store so seller A cannot fulfill/cancel seller B's lines.
+    const orders: Order[] = [];
+    for (const sellerLines of bySeller.values()) {
+      orders.push(
+        await createOrder({
+          currency: "GHS",
+          subtotalGhs: subtotalForLines(sellerLines),
+          status: "pending_payment",
+          userId,
+          buyerName,
+          buyerEmail,
+          streamId: body.streamId,
+          oneTap: Boolean(body.oneTap),
+          lines: sellerLines,
+          shipping,
+          paymentMethods: [...paymentMethods],
+          deliveryEstimate,
+        }),
+      );
+    }
+
+    const primary = orders[0];
+    if (!primary) {
+      return NextResponse.json({ error: "Checkout failed" }, { status: 500 });
     }
 
     if (userId) {
       const allUsers = await listUsers();
-      for (const [sellerId, sellerLines] of bySeller) {
+      for (const order of orders) {
+        const sellerId = order.lines[0]?.sellerId;
+        if (!sellerId) continue;
         const seller = await getSeller(sellerId);
         const ownerId =
           seller?.ownerUserId ??
           allUsers.find((u) => u.sellerId === sellerId)?.id;
         if (!ownerId || ownerId === userId) continue;
 
-        const productBlock = sellerLines
+        const productBlock = order.lines
           .map(
             (l) =>
               `• ${l.name} ×${l.quantity} — ${formatGhs(l.lineTotalGhs)} (${l.category})`,
           )
           .join("\n");
-        const sellerSubtotal = sellerLines.reduce(
-          (sum, l) => sum + l.lineTotalGhs,
-          0,
-        );
 
         const text = [
           `New Hubsom order ${order.id}`,
@@ -155,7 +175,7 @@ export async function POST(request: Request) {
           "",
           "Products:",
           productBlock,
-          `Subtotal: ${formatGhs(sellerSubtotal)}`,
+          `Subtotal: ${formatGhs(order.subtotalGhs)}`,
           "",
           "Ship to:",
           formatShippingBlock(shipping),
@@ -179,17 +199,25 @@ export async function POST(request: Request) {
     }
 
     return NextResponse.json({
-      orderId: order.id,
-      currency: order.currency,
-      subtotalGhs: order.subtotalGhs,
-      deliveryEstimate: order.deliveryEstimate,
-      paymentMethods: order.paymentMethods,
-      streamId: order.streamId,
-      oneTap: order.oneTap,
-      lines: order.lines,
-      shipping: order.shipping,
-      status: order.status,
-      createdAt: order.createdAt,
+      orderId: primary.id,
+      orderIds: orders.map((order) => order.id),
+      currency: primary.currency,
+      subtotalGhs,
+      deliveryEstimate: primary.deliveryEstimate,
+      paymentMethods: primary.paymentMethods,
+      streamId: primary.streamId,
+      oneTap: primary.oneTap,
+      lines,
+      shipping: primary.shipping,
+      status: primary.status,
+      createdAt: primary.createdAt,
+      orders: orders.map((order) => ({
+        orderId: order.id,
+        subtotalGhs: order.subtotalGhs,
+        status: order.status,
+        lines: order.lines,
+        createdAt: order.createdAt,
+      })),
     });
   } catch (error) {
     return NextResponse.json(
