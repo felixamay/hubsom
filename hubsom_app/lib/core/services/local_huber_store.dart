@@ -338,7 +338,12 @@ class LocalHuberStore {
       .where((d) => d.huberId == huberId && d.status == 'delivered')
       .toList();
 
-  /// Fan out a Hubsom shipment to every registered Huber (no demo riders).
+  /// Riders Hubsom may offer a live job to (verified and on Hub Now).
+  static List<HuberProfile> dispatchableRiders() => listProfiles()
+      .where((r) => r.isVerified && r.isOnline)
+      .toList();
+
+  /// Fan out a Hubsom shipment to verified Hubers who are on Hub Now.
   static Future<({Shipment shipment, List<HuberOffer> offers})> dispatchToHubers(
     Shipment shipment, {
     double? preferredFeeGhs,
@@ -346,10 +351,15 @@ class LocalHuberStore {
     if (shipment.status == 'cancelled' || shipment.status == 'delivered') {
       throw StateError('This shipment can’t accept new rider offers');
     }
-    final riders = listProfiles();
-    if (riders.isEmpty) {
+    if (listProfiles().isEmpty) {
       throw StateError(
         'No Huber drivers have signed up yet. Ask a rider to create a Huber account.',
+      );
+    }
+    final riders = dispatchableRiders();
+    if (riders.isEmpty) {
+      throw StateError(
+        'No approved Hubers riders are available yet. Riders must verify identity and go online.',
       );
     }
     final now = DateTime.now().toUtc();
@@ -431,6 +441,12 @@ class LocalHuberStore {
     }
     if (offer.isExpired) throw StateError('This offer has expired');
     if (!offer.isOpen) throw StateError('This offer is no longer open');
+    final liveDriver = profileById(driver.id) ?? driver;
+    if (!liveDriver.isVerified) {
+      throw StateError(
+        'Verify your identity before accepting Hubsom deliveries',
+      );
+    }
 
     final now = DateTime.now().toUtc().toIso8601String();
     for (var i = 0; i < offers.length; i++) {
