@@ -36,7 +36,9 @@ class _HuberHomePageState extends ConsumerState<HuberHomePage> {
     if (!mounted) return;
     setState(() {
       _profile = profile;
-      _offers = profile == null ? const [] : repo.openOffers(profile);
+      _offers = profile == null || !profile.isVerified
+          ? const []
+          : repo.openOffers(profile);
       _active = profile == null ? null : repo.activeDelivery(profile);
     });
   }
