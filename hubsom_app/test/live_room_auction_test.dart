@@ -10,7 +10,9 @@ import 'package:hubsom_app/core/repositories/seller_repository.dart';
 import 'package:hubsom_app/core/services/api_client.dart';
 import 'package:hubsom_app/core/services/cloud_store.dart';
 import 'package:hubsom_app/core/services/local_commerce_store.dart';
+import 'package:hubsom_app/core/services/local_huber_store.dart';
 import 'package:hubsom_app/core/services/local_store.dart';
+import 'package:hubsom_app/models/order.dart';
 import 'package:hubsom_app/models/stream.dart';
 import 'package:hubsom_app/models/user.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -257,6 +259,145 @@ void main() {
         LocalCommerceStore.preferFresherAuction(stale, fresh);
     expect(preferred?.currentBidGhs, 80);
     expect(preferred?.highestBidder, 'Kojo Bidder');
+  });
+
+  test('stale sold lot at a lower bid does not beat a higher live bid', () {
+    final higherLive = LiveAuction(
+      id: 'a1',
+      productId: 'p1',
+      startingBidGhs: 50,
+      currentBidGhs: 150,
+      minIncrementGhs: 5,
+      endsAt: DateTime.now()
+          .toUtc()
+          .add(const Duration(seconds: 8))
+          .toIso8601String(),
+      status: 'open',
+      highestBidder: 'Ama',
+      highestBidderId: 'buyer-ama',
+      bidderCount: 3,
+    );
+    final staleSold = higherLive.copyWith(
+      currentBidGhs: 80,
+      status: 'sold',
+      orderId: 'ord_auc_a1',
+      highestBidder: 'Kojo',
+      highestBidderId: 'buyer-kojo',
+      bidderCount: 1,
+    );
+    final preferred =
+        LocalCommerceStore.preferFresherAuction(higherLive, staleSold);
+    expect(preferred?.currentBidGhs, 150);
+    expect(preferred?.highestBidderId, 'buyer-ama');
+    expect(preferred?.orderId, isNull);
+    expect(preferred?.status, 'open');
+  });
+
+  test('stale cheaper auction order is not kept over a higher bid', () async {
+    final stream = await goLive();
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 150,
+      bidder: bidder,
+    );
+
+    final ended = LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+          endsAt: DateTime.now()
+              .toUtc()
+              .subtract(const Duration(seconds: 1))
+              .toIso8601String(),
+        );
+    await LocalCommerceStore.updateStream(stream.id, auction: ended);
+
+    final winner = await LocalCommerceStore.finalizeAuction(stream.id);
+    expect(winner, isNotNull);
+    expect(winner!.subtotalGhs, 150);
+    expect(winner.userId, 'buyer-1');
+
+    // Stale device still thinks this lot sold at 80 and tries to settle.
+    final staleSold = LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+          currentBidGhs: 80,
+          highestBidder: 'Other',
+          highestBidderId: 'buyer-stale',
+        );
+    await LocalCommerceStore.updateStream(stream.id, auction: staleSold);
+
+    final kept = await LocalCommerceStore.finalizeAuction(stream.id);
+    expect(kept?.id, winner.id);
+    expect(kept?.subtotalGhs, 150);
+    expect(kept?.userId, 'buyer-1');
+  });
+
+  test('higher bid replaces a cheaper auction order already on disk', () async {
+    final stream = await goLive();
+    final orderId = 'ord_auc_${stream.auction!.id}';
+    await LocalHuberStore.saveOrder(
+      Order(
+        id: orderId,
+        subtotalGhs: 80,
+        status: 'paid',
+        userId: 'buyer-stale',
+        buyerName: 'Stale Bidder',
+        lines: [
+          OrderLine(
+            productId: stream.auction!.productId,
+            name: 'Kente scarf',
+            quantity: 1,
+            unitPriceGhs: 80,
+            lineTotalGhs: 80,
+            category: 'fashion',
+          ),
+        ],
+        createdAt: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
+
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 150,
+      bidder: bidder,
+    );
+    final ended = LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+          endsAt: DateTime.now()
+              .toUtc()
+              .subtract(const Duration(seconds: 1))
+              .toIso8601String(),
+        );
+    await LocalCommerceStore.updateStream(stream.id, auction: ended);
+
+    final winner = await LocalCommerceStore.finalizeAuction(stream.id);
+    expect(winner?.id, orderId);
+    expect(winner?.subtotalGhs, 150);
+    expect(winner?.userId, 'buyer-1');
+    expect(winner?.buyerName, 'Kojo Bidder');
+  });
+
+  test('viewer does not settle a live auction from a stale clock', () async {
+    final stream = await goLive();
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 150,
+      bidder: bidder,
+    );
+    final ended = LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+          endsAt: DateTime.now()
+              .toUtc()
+              .subtract(const Duration(seconds: 1))
+              .toIso8601String(),
+        );
+    await LocalCommerceStore.updateStream(stream.id, auction: ended);
+
+    await LocalStore.setUserJson(jsonEncode(bidder.toJson()));
+    final live = LiveRepository(ApiClient());
+    final settled = await live.finalizeAuctionIfNeeded(stream.id);
+    expect(settled?.auction?.status, isNot('sold'));
+    expect(settled?.auction?.orderId, isNull);
+
+    await LocalStore.setUserJson(jsonEncode(seller.toJson()));
+    final host = LiveRepository(ApiClient());
+    final won = await host.finalizeAuctionIfNeeded(stream.id);
+    expect(won?.auction?.status, 'sold');
+    expect(won?.auction?.orderId, isNotNull);
   });
 
   test('LiveAuction.isOpen reflects status and end time', () {
