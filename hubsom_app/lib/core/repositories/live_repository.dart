@@ -326,13 +326,21 @@ class LiveRepository {
   Future<LiveStream?> finalizeAuctionIfNeeded(String streamId) async {
     // Pull freshest cloud auction first so host/viewer agree on winner.
     await getStream(streamId);
-    final order = await LocalCommerceStore.finalizeAuction(streamId);
     final stream = LocalCommerceStore.getStream(streamId);
-    if (stream != null) await _syncStream(stream);
-    if (order != null) {
-      // Order already cloud-synced via LocalHuberStore.saveOrder.
-    }
-    return stream;
+    if (stream == null || stream.auction == null) return stream;
+
+    // Only the host settles. A viewer whose clock hit zero on a stale
+    // lower bid would otherwise mint (and cloud-sync) the wrong winner.
+    final user = _user;
+    final isHost = user != null &&
+        (user.sellerId == stream.sellerId ||
+            stream.hosts.any((h) => h.id == user.id));
+    if (!isHost) return stream;
+
+    await LocalCommerceStore.finalizeAuction(streamId);
+    final settled = LocalCommerceStore.getStream(streamId);
+    if (settled != null) await _syncStream(settled);
+    return settled;
   }
 
   Future<Map<String, dynamic>> analytics(String streamId) async {

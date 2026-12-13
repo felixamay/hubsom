@@ -266,6 +266,12 @@ class LocalCommerceStore {
   static LiveAuction? preferFresherAuction(LiveAuction? a, LiveAuction? b) {
     if (a == null) return b;
     if (b == null) return a;
+    // Same lot: a stale device that already minted a sold order at a
+    // lower bid must not discard a higher live bid from another phone.
+    if (a.id == b.id) {
+      if (b.currentBidGhs > a.currentBidGhs + 0.001) return b;
+      if (a.currentBidGhs > b.currentBidGhs + 0.001) return a;
+    }
     if (b.orderId != null && a.orderId == null) return b;
     if (a.orderId != null && b.orderId == null) return a;
     if (b.status == 'sold' && a.status != 'sold') return b;
@@ -583,10 +589,12 @@ class LocalCommerceStore {
     var auction = stream.auction!;
 
     if (auction.orderId != null) {
-      for (final o in LocalHuberStore.listOrders()) {
-        if (o.id == auction.orderId) return o;
+      final existing = LocalHuberStore.getOrder(auction.orderId!);
+      if (existing == null) return null;
+      if (existing.subtotalGhs + 0.001 >= auction.currentBidGhs) {
+        return existing;
       }
-      return null;
+      // Cheaper stale win — fall through and replace with this higher bid.
     }
 
     // Still counting down.
@@ -614,18 +622,19 @@ class LocalCommerceStore {
 
     final product = getProduct(auction.productId);
     final orderId = 'ord_auc_${auction.id}';
-    // Idempotent if another device already saved this order id.
-    for (final o in LocalHuberStore.listOrders()) {
-      if (o.id == orderId) {
-        await updateStream(
-          streamId,
-          auction: auction.copyWith(status: 'sold', orderId: orderId),
-        );
-        return o;
-      }
+    final price = auction.currentBidGhs;
+    // Keep a higher (or equal) win already written by another device.
+    // Replace only when this device has a strictly higher bid so a stale
+    // clock cannot steal the lot at a lower price.
+    final existingWin = LocalHuberStore.getOrder(orderId);
+    if (existingWin != null && existingWin.subtotalGhs + 0.001 >= price) {
+      await updateStream(
+        streamId,
+        auction: auction.copyWith(status: 'sold', orderId: orderId),
+      );
+      return existingWin;
     }
 
-    final price = auction.currentBidGhs;
     final order = Order(
       id: orderId,
       subtotalGhs: price,
