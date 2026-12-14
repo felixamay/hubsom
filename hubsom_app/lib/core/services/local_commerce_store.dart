@@ -435,15 +435,26 @@ class LocalCommerceStore {
     List<String>? productIds,
     bool end = false,
   }) async {
+    if (end) {
+      // Settle a winning bid before the show is marked ended, otherwise
+      // needsFinalize never fires (status is no longer "open") and the
+      // winner order is lost.
+      await finalizeAuction(id, force: true);
+    }
     final streams = listStreams();
     final idx = streams.indexWhere((s) => s.id == id);
     if (idx < 0) return null;
     var s = streams[idx];
     if (end) {
+      final settled = s.auction;
+      final closeUnsold = settled != null &&
+          settled.status != 'sold' &&
+          settled.status != 'reserve_not_met' &&
+          settled.orderId == null;
       s = s.copyWith(
         status: 'ended',
         endedAt: DateTime.now().toUtc().toIso8601String(),
-        auction: s.auction?.copyWith(status: 'closed'),
+        auction: closeUnsold ? settled.copyWith(status: 'closed') : settled,
         replayAvailable: true,
       );
     } else {
@@ -577,7 +588,11 @@ class LocalCommerceStore {
   }
 
   /// When the auction clock hits zero with a winner, create a seller order once.
-  static Future<Order?> finalizeAuction(String streamId) async {
+  /// [force] settles immediately (host ended the show) even if time remains.
+  static Future<Order?> finalizeAuction(
+    String streamId, {
+    bool force = false,
+  }) async {
     final stream = getStream(streamId);
     if (stream == null || stream.auction == null) return null;
     var auction = stream.auction!;
@@ -589,15 +604,17 @@ class LocalCommerceStore {
       return null;
     }
 
-    // Still counting down.
-    if (auction.status == 'open' && auction.isOpen) return null;
+    // Still counting down — unless the host is ending the show now.
+    if (!force && auction.status == 'open' && auction.isOpen) return null;
 
     // Asking price not met — mark for seller to extend (no order yet).
+    // Ending the show removes the chance to extend, so close as unsold.
     if (!auction.askMet) {
-      if (auction.status != 'reserve_not_met') {
+      final nextStatus = force ? 'closed' : 'reserve_not_met';
+      if (auction.status != nextStatus) {
         await updateStream(
           streamId,
-          auction: auction.copyWith(status: 'reserve_not_met'),
+          auction: auction.copyWith(status: nextStatus),
         );
       }
       return null;

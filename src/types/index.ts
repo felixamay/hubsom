@@ -118,7 +118,11 @@ export interface LiveAuction {
   endsAt: string;
   bidderCount: number;
   highestBidder?: string;
+  highestBidderId?: string;
+  highestBidderEmail?: string;
   status: "upcoming" | "open" | "closing" | "sold" | "unsold";
+  /** Set when the winning bid is converted into a seller order. */
+  orderId?: string;
 }
 
 export interface LiveStream {

@@ -99,7 +99,17 @@ class LiveRepository {
       final data = ApiResponse.asMap(res.data);
       final streamMap = data?['stream'] as Map? ?? data;
       if (streamMap != null && streamMap['id'] != null) {
-        return LiveStream.fromJson(Map<String, dynamic>.from(streamMap));
+        final remote = LiveStream.fromJson(
+          Map<String, dynamic>.from(streamMap),
+        );
+        final local = LocalCommerceStore.getStream(remote.id);
+        if (local == null) {
+          await LocalCommerceStore.upsertStream(remote);
+          return remote;
+        }
+        final merged = LocalCommerceStore.mergeStreams(local, remote);
+        await LocalCommerceStore.upsertStream(merged);
+        return merged;
       }
     } catch (_) {
       // fall through
@@ -166,7 +176,10 @@ class LiveRepository {
       final data = ApiResponse.asMap(res.data);
       final streamMap = data?['stream'] as Map? ?? data;
       if (streamMap != null && streamMap['id'] != null) {
-        return LiveStream.fromJson(Map<String, dynamic>.from(streamMap));
+        final ended = LiveStream.fromJson(
+          Map<String, dynamic>.from(streamMap),
+        );
+        await LocalCommerceStore.upsertStream(ended);
       }
     } catch (_) {
       // fall through
@@ -279,6 +292,12 @@ class LiveRepository {
   List<LiveReaction> recentReactions(String streamId) =>
       LocalCommerceStore.recentReactions(streamId);
 
+  Future<void> _persistAuction(String auctionId, LiveAuction auction) async {
+    final stream = LocalCommerceStore.findStreamByAuction(auctionId);
+    if (stream == null) return;
+    await LocalCommerceStore.updateStream(stream.id, auction: auction);
+  }
+
   Future<LiveAuction> placeBid(String auctionId, double amountGhs) async {
     try {
       final res = await _api.post(
@@ -286,11 +305,19 @@ class LiveRepository {
         data: {'amountGhs': amountGhs},
       );
       final data = ApiResponse.asMap(res.data);
-      final auction = data?['auction'] as Map? ?? data;
-      if (auction != null && auction['id'] != null) {
-        return LiveAuction.fromJson(Map<String, dynamic>.from(auction));
+      final status = res.statusCode ?? 200;
+      final auctionMap = data?['auction'] as Map? ?? (status < 400 ? data : null);
+      LiveAuction? parsed;
+      if (auctionMap != null && auctionMap['id'] != null) {
+        parsed = LiveAuction.fromJson(Map<String, dynamic>.from(auctionMap));
+        await _persistAuction(auctionId, parsed);
       }
-    } catch (_) {
+      if (status >= 400) {
+        throw StateError(data?['error'] as String? ?? 'Bid failed');
+      }
+      if (parsed != null) return parsed;
+    } catch (e) {
+      if (e is StateError) rethrow;
       // fall through
     }
     final user = _user;
