@@ -10,6 +10,7 @@ import 'package:hubsom_app/core/repositories/seller_repository.dart';
 import 'package:hubsom_app/core/services/api_client.dart';
 import 'package:hubsom_app/core/services/cloud_store.dart';
 import 'package:hubsom_app/core/services/local_commerce_store.dart';
+import 'package:hubsom_app/core/services/local_huber_store.dart';
 import 'package:hubsom_app/core/services/local_store.dart';
 import 'package:hubsom_app/models/stream.dart';
 import 'package:hubsom_app/models/user.dart';
@@ -285,6 +286,51 @@ void main() {
     expect(ended.needsFinalize, isFalse); // no highest bidder
   });
 
+
+  test('ending a live show with a winning bid creates a seller order', () async {
+    final stream = await goLive();
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 150,
+      bidder: bidder,
+    );
+    expect(LocalCommerceStore.getStream(stream.id)!.auction!.isOpen, isTrue);
+
+    final ended = await LocalCommerceStore.updateStream(stream.id, end: true);
+    expect(ended!.status, 'ended');
+    expect(ended.auction?.status, 'sold');
+    expect(ended.auction?.orderId, isNotNull);
+    expect(ended.auction?.highestBidderId, 'buyer-1');
+
+    final orders = LocalHuberStore.listOrders();
+    expect(orders.any((o) => o.id == ended.auction!.orderId), isTrue);
+    final order = orders.firstWhere((o) => o.id == ended.auction!.orderId);
+    expect(order.userId, 'buyer-1');
+    expect(order.buyerName, 'Kojo Bidder');
+    expect(order.subtotalGhs, 150);
+    expect(order.status, 'paid');
+  });
+
+  test('late finalize after a winning bid does not mark the lot unsold', () async {
+    final stream = await goLive();
+    await LocalCommerceStore.placeBid(
+      auctionId: stream.auction!.id,
+      amountGhs: 150,
+      bidder: bidder,
+    );
+    final expired = LocalCommerceStore.getStream(stream.id)!.auction!.copyWith(
+          endsAt: DateTime.now()
+              .toUtc()
+              .subtract(const Duration(seconds: 1))
+              .toIso8601String(),
+        );
+    await LocalCommerceStore.updateStream(stream.id, auction: expired);
+
+    final order = await LocalCommerceStore.finalizeAuction(stream.id);
+    expect(order, isNotNull);
+    expect(LocalCommerceStore.getStream(stream.id)!.auction!.status, 'sold');
+    expect(LocalCommerceStore.getStream(stream.id)!.auction!.status, isNot('unsold'));
+  });
 
   test('closed unsold auctions stay on Auctions; sold do not (no history dump)', () async {
     final stream = await goLive();

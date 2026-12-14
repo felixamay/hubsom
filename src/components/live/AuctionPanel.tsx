@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useSession } from "next-auth/react";
 import { Gavel } from "lucide-react";
 import { SaveProductButton } from "@/components/product/SaveProductButton";
 import { Countdown } from "@/components/ui/Countdown";
@@ -19,11 +18,20 @@ export function AuctionPanel({
   onAuctionChange?: (auction: LiveAuction) => void;
   initiallySaved?: boolean;
 }) {
-  const { data: session } = useSession();
   const [current, setCurrent] = useState(auction);
   const [bidding, setBidding] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const ended = new Date(current.endsAt).getTime() <= Date.now();
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const ended =
+    new Date(current.endsAt).getTime() <= now ||
+    current.status === "sold" ||
+    current.status === "unsold";
 
   useEffect(() => {
     setCurrent(auction);
@@ -42,7 +50,6 @@ export function AuctionPanel({
         credentials: "same-origin",
         body: JSON.stringify({
           amountGhs: amount,
-          bidder: session?.user?.name || undefined,
         }),
       });
       const data = (await res.json()) as {
@@ -134,7 +141,7 @@ export function AuctionPanel({
       ) : null}
       <button
         type="button"
-        disabled={bidding || ended || current.status === "sold"}
+        disabled={bidding || ended}
         onClick={() => void placeBid()}
         className="mt-4 w-full rounded-xl bg-hubsom-gold py-3 text-sm font-bold text-hubsom-ink transition hover:bg-hubsom-sun disabled:opacity-60"
       >

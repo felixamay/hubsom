@@ -1,6 +1,11 @@
+import { AsyncLocalStorage } from "async_hooks";
 import { promises as fs } from "fs";
 import path from "path";
-import type { LiveStream, ProductCategory, StreamHost } from "@/types";
+import type { LiveAuction, LiveStream, ProductCategory, StreamHost } from "@/types";
+import {
+  attachWinnerOrder,
+  closeAuction,
+} from "@/lib/data/auction-settlement";
 import { getProduct } from "@/lib/data/products";
 import { ensureDefaultSeller } from "@/lib/data/sellers";
 
@@ -8,6 +13,22 @@ const DATA_DIR = path.join(process.cwd(), ".data");
 const STORE_FILE = path.join(DATA_DIR, "live-streams.json");
 
 type StoreShape = Record<string, LiveStream>;
+
+let writeChain: Promise<unknown> = Promise.resolve();
+const lockHeld = new AsyncLocalStorage<boolean>();
+
+function withStreamStoreLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (lockHeld.getStore()) return fn();
+  const run = writeChain.then(
+    () => lockHeld.run(true, fn),
+    () => lockHeld.run(true, fn),
+  );
+  writeChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 async function ensureStore(): Promise<StoreShape> {
   try {
@@ -45,47 +66,133 @@ export async function getStreamById(
 }
 
 export async function upsertStream(stream: LiveStream): Promise<LiveStream> {
-  const store = await ensureStore();
-  store[stream.id] = stream;
-  await writeStore(store);
-  return stream;
+  return withStreamStoreLock(async () => {
+    const store = await ensureStore();
+    store[stream.id] = stream;
+    await writeStore(store);
+    return stream;
+  });
 }
 
 export async function patchStream(
   id: string,
   patch: Partial<LiveStream>,
 ): Promise<LiveStream | undefined> {
-  const current = await getStreamById(id);
-  if (!current) return undefined;
-  const next = { ...current, ...patch };
-  return upsertStream(next);
+  return withStreamStoreLock(async () => {
+    const current = await getStreamById(id);
+    if (!current) return undefined;
+    const next = { ...current, ...patch };
+    return upsertStream(next);
+  });
 }
 
 export async function endLiveStream(id: string): Promise<LiveStream | undefined> {
-  const current = await getStreamById(id);
-  if (!current) return undefined;
-  if (current.status === "ended" || current.status === "replay") {
-    return current;
-  }
+  return withStreamStoreLock(async () => {
+    const current = await getStreamById(id);
+    if (!current) return undefined;
+    if (current.status === "ended" || current.status === "replay") {
+      return current;
+    }
 
-  const auction =
-    current.auction &&
-    (current.auction.status === "open" || current.auction.status === "closing")
-      ? {
-          ...current.auction,
-          status:
-            current.auction.bidderCount > 0
-              ? ("sold" as const)
-              : ("unsold" as const),
-        }
-      : current.auction;
+    let auction = current.auction;
+    if (
+      auction &&
+      (auction.status === "open" || auction.status === "closing")
+    ) {
+      auction = closeAuction(auction);
+      auction = await attachWinnerOrder(current, auction);
+    }
 
-  return upsertStream({
-    ...current,
-    status: "ended",
-    endedAt: new Date().toISOString(),
-    auction,
-    replayAvailable: current.replayAvailable || Boolean(current.recordingUrl),
+    return upsertStream({
+      ...current,
+      status: "ended",
+      endedAt: new Date().toISOString(),
+      auction,
+      replayAvailable: current.replayAvailable || Boolean(current.recordingUrl),
+    });
+  });
+}
+
+export type ApplyAuctionBidInput = {
+  auctionId: string;
+  amountGhs: number;
+  bidderName: string;
+  bidderId: string;
+  bidderEmail?: string;
+};
+
+export type ApplyAuctionBidResult =
+  | { ok: true; stream: LiveStream; auction: LiveAuction }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      auction?: LiveAuction;
+      minNextGhs?: number;
+      currentBidGhs?: number;
+    };
+
+export async function applyAuctionBid(
+  input: ApplyAuctionBidInput,
+): Promise<ApplyAuctionBidResult> {
+  return withStreamStoreLock(async () => {
+    const stream = await findStreamByAuctionId(input.auctionId);
+    if (!stream?.auction) {
+      return { ok: false, status: 404, error: "Auction not found" };
+    }
+
+    const auction = stream.auction;
+    if (auction.status !== "open" && auction.status !== "closing") {
+      return {
+        ok: false,
+        status: 400,
+        error: "This auction is no longer accepting bids",
+        auction,
+      };
+    }
+
+    if (new Date(auction.endsAt).getTime() <= Date.now()) {
+      const closed = closeAuction(auction);
+      const settled = await attachWinnerOrder(stream, closed);
+      const updated = await upsertStream({ ...stream, auction: settled });
+      return {
+        ok: false,
+        status: 400,
+        error: "Auction has ended",
+        auction: updated.auction ?? settled,
+      };
+    }
+
+    const minNext =
+      Math.round((auction.currentBidGhs + auction.minIncrementGhs) * 100) /
+      100;
+    if (input.amountGhs < minNext) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Bid must be at least GHS ${minNext.toFixed(2)}`,
+        minNextGhs: minNext,
+        currentBidGhs: auction.currentBidGhs,
+        auction,
+      };
+    }
+
+    const nextAuction: LiveAuction = {
+      ...auction,
+      currentBidGhs: input.amountGhs,
+      bidderCount: auction.bidderCount + 1,
+      highestBidder: input.bidderName,
+      highestBidderId: input.bidderId,
+      highestBidderEmail: input.bidderEmail,
+      status: "open",
+    };
+
+    const updated = await upsertStream({ ...stream, auction: nextAuction });
+    return {
+      ok: true,
+      stream: updated,
+      auction: updated.auction ?? nextAuction,
+    };
   });
 }
 
