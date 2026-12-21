@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/auth";
+import { sellerAllowedDestinationOverlay } from "@/lib/buyer-dropoff";
 import {
   getOrder,
   updateOrderShipping,
@@ -56,9 +57,9 @@ export async function PATCH(
 
   try {
     if (body.shipping || body.location) {
+      const overlay = sellerAllowedDestinationOverlay(body.shipping);
       const order = await updateOrderShipping(orderId, {
-        ...body.shipping,
-        location: body.location ?? body.shipping?.location,
+        location: body.location ?? overlay.location,
       });
       return NextResponse.json({ order });
     }
