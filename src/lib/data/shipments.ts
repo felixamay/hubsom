@@ -1,3 +1,4 @@
+import { sellerAllowedDestinationOverlay } from "@/lib/buyer-dropoff";
 import { readJsonFile, writeJsonFile } from "@/lib/data/persist";
 import { getOrder } from "@/lib/data/orders";
 import {
@@ -90,12 +91,17 @@ export async function createConsolidatedShipment(input: {
     throw new Error("Add a shipping destination before consolidating");
   }
 
+  // Paid checkout already has a drop-off. Sellers may attach a pin, not
+  // replace the recipient or street with their own address.
+  const overlay = destinationBase
+    ? sellerAllowedDestinationOverlay(input.destination)
+    : input.destination;
   const destination = normalizeShipping({
     ...destinationBase,
-    ...input.destination,
+    ...overlay,
     location:
-      input.destination?.location !== undefined
-        ? input.destination.location
+      overlay?.location !== undefined
+        ? overlay.location
         : destinationBase?.location,
   });
 
@@ -134,17 +140,18 @@ export async function updateShipmentDestination(
   if (idx < 0) return undefined;
 
   const current = store.shipments[idx];
+  const overlay = sellerAllowedDestinationOverlay(patch.destination);
   let location = current.destination.location;
   if (patch.location === null) location = undefined;
   else if (patch.location !== undefined) {
     location = normalizeGeoLocation(patch.location);
-  } else if (patch.destination?.location !== undefined) {
-    location = normalizeGeoLocation(patch.destination.location);
+  } else if (overlay.location !== undefined) {
+    location = normalizeGeoLocation(overlay.location);
   }
 
   const destination = normalizeShipping({
     ...current.destination,
-    ...patch.destination,
+    ...overlay,
     location,
   });
 
