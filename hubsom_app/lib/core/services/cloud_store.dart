@@ -203,10 +203,19 @@ class CloudStore {
     }
   }
 
+  /// Tests inspect which docs would be written without hitting the network.
+  @visibleForTesting
+  static void Function(String collection, List<Map<String, dynamic>> rows)?
+      debugOnUpsert;
+
   static Future<void> upsertDocs(
     String collection,
     List<Map<String, dynamic>> rows,
   ) async {
+    debugOnUpsert?.call(
+      collection,
+      [for (final row in rows) Map<String, dynamic>.from(row)],
+    );
     if (!useNetwork || rows.isEmpty) return;
     final sdk = _db;
     if (sdk != null) {
