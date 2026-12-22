@@ -40,17 +40,19 @@ class LocalHuberStore {
 
   static Future<void> _writeList(String key, List<Map<String, dynamic>> rows) async {
     await LocalStore.setString(key, jsonEncode(rows));
-    final collection = switch (key) {
-      _profilesKey => CloudStore.hubers,
-      _offersKey => CloudStore.offers,
-      _deliveriesKey => CloudStore.deliveries,
-      _ordersKey => CloudStore.orders,
-      _shipmentsKey => CloudStore.shipments,
-      _ => null,
-    };
-    if (collection != null) {
+  }
+
+  /// Persist only the rows this mutation changed. Writing the full local
+  /// snapshot would replay stale hydrated copies of other riders' wallets
+  /// and other sellers' orders onto Firestore.
+  static Future<void> _syncCloud(
+    String collection,
+    List<Map<String, dynamic>> rows,
+  ) async {
+    if (rows.isEmpty) return;
+    try {
       await CloudStore.upsertDocs(collection, rows);
-    }
+    } catch (_) {}
   }
 
   // --- profiles ---
@@ -81,6 +83,7 @@ class LocalHuberStore {
       rows.add(profile);
     }
     await _writeList(_profilesKey, rows.map((e) => e.toJson()).toList());
+    await _syncCloud(CloudStore.hubers, [profile.toJson()]);
     return profile;
   }
 
@@ -152,9 +155,7 @@ class LocalHuberStore {
       rows.insert(0, order);
     }
     await _writeList(_ordersKey, rows.map((e) => e.toJson()).toList());
-    try {
-      await CloudStore.upsertDocs(CloudStore.orders, [order.toJson()]);
-    } catch (_) {}
+    await _syncCloud(CloudStore.orders, [order.toJson()]);
     return order;
   }
 
@@ -220,9 +221,7 @@ class LocalHuberStore {
       rows.insert(0, shipment);
     }
     await _writeList(_shipmentsKey, rows.map((e) => e.toJson()).toList());
-    try {
-      await CloudStore.upsertDocs(CloudStore.shipments, [shipment.toJson()]);
-    } catch (_) {}
+    await _syncCloud(CloudStore.shipments, [shipment.toJson()]);
     return shipment;
   }
 
@@ -392,6 +391,10 @@ class LocalHuberStore {
         .where((o) => o.shipmentId != shipment.id)
         .toList();
     await _saveOffers([...offers, ...existing]);
+    await _syncCloud(
+      CloudStore.offers,
+      offers.map((e) => e.toJson()).toList(),
+    );
 
     final contractOffers = offers
         .map(
@@ -441,6 +444,13 @@ class LocalHuberStore {
       }
     }
     await _saveOffers(offers);
+    await _syncCloud(
+      CloudStore.offers,
+      offers
+          .where((o) => o.shipmentId == offer.shipmentId)
+          .map((e) => e.toJson())
+          .toList(),
+    );
 
     final shipment = getShipment(offer.shipmentId);
     if (shipment != null) {
@@ -504,6 +514,7 @@ class LocalHuberStore {
     final deliveries = listDeliveries();
     deliveries.insert(0, delivery);
     await _saveDeliveries(deliveries);
+    await _syncCloud(CloudStore.deliveries, [delivery.toJson()]);
     final assignedShipment = getShipment(offer.shipmentId);
     if (assignedShipment != null) {
       await syncOrdersForShipment(assignedShipment, 'processing');
@@ -520,6 +531,7 @@ class LocalHuberStore {
     if (idx < 0) throw StateError('Offer not found');
     offers[idx] = offers[idx].copyWith(status: 'declined');
     await _saveOffers(offers);
+    await _syncCloud(CloudStore.offers, [offers[idx].toJson()]);
     final decided = driver.completedCount + driver.declinedCount + 1;
     await upsertProfile(
       driver.copyWith(
@@ -548,6 +560,7 @@ class LocalHuberStore {
     final updated = current.copyWith(status: nextStatus, updatedAt: now);
     rows[idx] = updated;
     await _saveDeliveries(rows);
+    await _syncCloud(CloudStore.deliveries, [updated.toJson()]);
 
     final shipment = getShipment(current.shipmentId);
     if (shipment != null) {
