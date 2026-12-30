@@ -66,15 +66,14 @@ class LocalCommerceStore {
   static Future<Seller> ensureSellerForUser(HubsomUser user) async {
     final sellers = listSellers();
     for (final s in sellers) {
-      if (s.ownerUserId == user.id ||
-          (user.sellerId != null && s.id == user.sellerId)) {
+      if (s.ownerUserId == user.id) {
         return s;
       }
     }
 
-    final id = user.sellerId?.isNotEmpty == true
-        ? user.sellerId!
-        : 'seller-${user.id}';
+    // Never mint a store under a client-supplied sellerId — that id may belong
+    // to another seller who is not in this device cache yet.
+    final id = 'seller-${user.id}';
     final slug = id.replaceAll(RegExp(r'[^a-zA-Z0-9-]'), '-').toLowerCase();
     final seller = Seller(
       id: id,
