@@ -239,7 +239,9 @@ class SellerRepository {
     if (user == null) throw AuthException('Sign in required');
     final seller = await LocalCommerceStore.ensureSellerForUser(user);
     final existing = LocalCommerceStore.getProduct(productId);
-    if (existing == null || existing.sellerId != seller.id) {
+    if (existing == null ||
+        existing.sellerId != seller.id ||
+        seller.ownerUserId != user.id) {
       throw AuthException('You can only edit your own products');
     }
 
@@ -322,7 +324,9 @@ class SellerRepository {
     if (user == null) throw AuthException('Sign in required');
     final seller = await LocalCommerceStore.ensureSellerForUser(user);
     final existing = LocalCommerceStore.getProduct(productId);
-    if (existing == null || existing.sellerId != seller.id) {
+    if (existing == null ||
+        existing.sellerId != seller.id ||
+        seller.ownerUserId != user.id) {
       throw AuthException('You can only update your own products');
     }
     final updated = existing.copyWith(stock: quantity);
@@ -343,7 +347,9 @@ class SellerRepository {
     if (user == null) throw AuthException('Sign in required');
     final seller = await LocalCommerceStore.ensureSellerForUser(user);
     final existing = LocalCommerceStore.getProduct(productId);
-    if (existing == null || existing.sellerId != seller.id) {
+    if (existing == null ||
+        existing.sellerId != seller.id ||
+        seller.ownerUserId != user.id) {
       throw AuthException('You can only delete your own products');
     }
 

@@ -11,6 +11,7 @@ import 'package:hubsom_app/core/services/api_client.dart';
 import 'package:hubsom_app/core/services/cloud_store.dart';
 import 'package:hubsom_app/core/services/local_commerce_store.dart';
 import 'package:hubsom_app/core/services/local_store.dart';
+import 'package:hubsom_app/models/user.dart';
 import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -97,5 +98,57 @@ void main() {
       }),
       throwsA(isA<AuthException>()),
     );
+  });
+
+  test('stolen session sellerId cannot attach to another store or delete its listing',
+      () async {
+    final owner = const HubsomUser(
+      id: 'owner-1',
+      email: 'ama@hubsom.test',
+      name: 'Ama',
+      role: 'seller',
+    );
+    final victimStore = await LocalCommerceStore.ensureSellerForUser(owner);
+    expect(victimStore.ownerUserId, 'owner-1');
+
+    final tiny = _dataUrl(_jpeg());
+    await LocalStore.setUserJson(jsonEncode(owner.toJson()));
+    final created = await SellerRepository(ApiClient()).createProduct({
+      'name': 'Kente wrap',
+      'description': 'Handwoven kente',
+      'category': 'fashion',
+      'priceGhs': 200,
+      'stock': 4,
+      'images': [tiny, tiny, tiny],
+    });
+    final productId = '${created['id']}';
+    expect(LocalCommerceStore.getProduct(productId)?.sellerId, victimStore.id);
+    expect(LocalCommerceStore.getProduct(productId)?.stock, 4);
+
+    final attacker = HubsomUser(
+      id: 'attacker-9',
+      email: 'thief@hubsom.test',
+      name: 'Thief',
+      role: 'seller',
+      sellerId: victimStore.id,
+    );
+    await LocalStore.setUserJson(jsonEncode(attacker.toJson()));
+
+    final attached = await LocalCommerceStore.ensureSellerForUser(attacker);
+    expect(attached.id, isNot(victimStore.id));
+    expect(attached.ownerUserId, attacker.id);
+    expect(LocalCommerceStore.getSeller(victimStore.id)?.ownerUserId, 'owner-1');
+
+    final attackerRepo = SellerRepository(ApiClient());
+    expect(
+      () => attackerRepo.deleteProduct(productId),
+      throwsA(isA<AuthException>()),
+    );
+    expect(
+      () => attackerRepo.updateQuantity(productId, 0),
+      throwsA(isA<AuthException>()),
+    );
+    expect(LocalCommerceStore.getProduct(productId)?.stock, 4);
+    expect(LocalCommerceStore.getProduct(productId)?.sellerId, victimStore.id);
   });
 }
