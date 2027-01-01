@@ -5,6 +5,7 @@ import {
   getFlashSaleProducts,
   listProducts,
 } from "@/lib/data/products";
+import { FLASH_SALE_MAX_DISCOUNT_PCT } from "@/lib/pricing";
 import { ensureSellerForUser } from "@/lib/data/sellers";
 import { getUserById, updateUserProfile } from "@/lib/data/users";
 import type { ProductCategory } from "@/types";
@@ -83,6 +84,22 @@ export async function POST(request: Request) {
       { error: "Upload at least 3 product images before saving" },
       { status: 400 },
     );
+  }
+
+  if (body.flashSale) {
+    const discountPct = Math.round(Number(body.flashSale.discountPct));
+    if (
+      !Number.isFinite(discountPct) ||
+      discountPct < 1 ||
+      discountPct > FLASH_SALE_MAX_DISCOUNT_PCT
+    ) {
+      return NextResponse.json(
+        {
+          error: `Flash sale discount must be between 1 and ${FLASH_SALE_MAX_DISCOUNT_PCT} percent`,
+        },
+        { status: 400 },
+      );
+    }
   }
 
   const user = await getUserById(session.user.id);
