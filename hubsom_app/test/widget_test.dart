@@ -27,4 +27,20 @@ void main() {
     expect(p.effectivePrice, 80);
     expect(formatGhs(80), contains('80'));
   });
+
+  test('Product effective price never goes negative', () {
+    final p = Product(
+      id: '1',
+      slug: 'demo',
+      name: 'Demo',
+      description: '',
+      category: 'fashion',
+      priceGhs: 100,
+      images: const [],
+      sellerId: 's1',
+      stock: 1,
+      flashSale: const FlashSale(endsAt: '2099-01-01', discountPct: 200),
+    );
+    expect(p.effectivePrice, 10);
+  });
 }

@@ -1,9 +1,24 @@
 import { ALL_FULFILLMENT_MODES } from "@/lib/categories";
 import { readJsonFile, slugify, writeJsonFile } from "@/lib/data/persist";
-import { getEffectivePrice } from "@/lib/pricing";
+import {
+  clampFlashSaleDiscountPct,
+  getEffectivePrice,
+} from "@/lib/pricing";
 import type { Product, ProductBundle, ProductCategory } from "@/types";
 
 export { getEffectivePrice };
+
+function normalizeFlashSale(
+  flashSale: Product["flashSale"] | undefined,
+): Product["flashSale"] | undefined {
+  if (!flashSale) return undefined;
+  const discountPct = clampFlashSaleDiscountPct(flashSale.discountPct);
+  if (discountPct < 1) return undefined;
+  return {
+    endsAt: flashSale.endsAt,
+    discountPct,
+  };
+}
 
 const FILE = "products.json";
 type Store = { products: Product[]; bundles: ProductBundle[] };
@@ -93,7 +108,7 @@ export async function createProduct(input: CreateProductInput): Promise<Product>
     rating: 0,
     reviewCount: 0,
     tags: input.tags ?? [],
-    flashSale: input.flashSale,
+    flashSale: normalizeFlashSale(input.flashSale),
     supports: [...ALL_FULFILLMENT_MODES],
   };
 

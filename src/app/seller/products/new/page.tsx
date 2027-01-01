@@ -163,7 +163,14 @@ export default function NewProductPage() {
               min={1}
               max={90}
               value={discountPct}
-              onChange={(e) => setDiscountPct(Number(e.target.value) || 1)}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                if (!Number.isFinite(next)) {
+                  setDiscountPct(1);
+                  return;
+                }
+                setDiscountPct(Math.min(90, Math.max(1, Math.round(next))));
+              }}
               className="mt-2 w-full rounded-xl border border-hubsom-forest/15 px-3 py-2.5"
             />
           </label>

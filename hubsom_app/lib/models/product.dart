@@ -58,8 +58,10 @@ class Product extends Equatable {
   final String? demoVideoUrl;
 
   double get effectivePrice {
-    if (flashSale == null) return priceGhs;
-    return priceGhs * (1 - flashSale!.discountPct / 100);
+    if (flashSale == null) return priceGhs < 0 ? 0 : priceGhs;
+    final pct = flashSale!.discountPct.clamp(0, 90);
+    final price = priceGhs * (1 - pct / 100);
+    return price < 0 ? 0 : price;
   }
 
   bool get showsDemoVideo =>
